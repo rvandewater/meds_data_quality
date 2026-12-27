@@ -11,6 +11,7 @@ import pyarrow.parquet as pq
 import pytest
 
 from MEDS_data_quality.event_times import TimeWindow, filter_event_times
+from MEDS_data_quality.record import merge_stage_counts, write_json_atomic
 
 
 def _events(subject: int, birth: dt) -> pl.DataFrame:
@@ -91,6 +92,111 @@ def test_filter_event_times_rules_and_counts(window, kept, by_group):
     # Subject 2's 1900 birth year is a placeholder; no subject loses every event.
     assert counts["placeholder_birth_year_subjects"] == 1
     assert counts["subjects_all_events_flagged"] == 0
+
+
+def _after_death_events() -> pl.DataFrame:
+    """Three subjects: one that died on 10 January 2020 at noon, with records around the death and the margins;
+    one without a death; one with two deaths a month apart."""
+    death = dt(2020, 1, 10, 12)
+    rows = [
+        (1, None, "GENDER//F"),
+        (1, dt(1950, 1, 1), "MEDS_BIRTH"),
+        (1, dt(2020, 1, 9), "LAB//before"),
+        (1, death, "MEDS_DEATH"),
+        (1, death, "LAB//at_death"),
+        (1, dt(2020, 1, 11, 12), "LAB//one_day"),
+        (1, dt(2020, 1, 11, 12, 0, 0, 1), "LAB//one_day_and_a_bit"),
+        (1, dt(2020, 1, 15, 12), "LAB//five_days"),
+        (1, dt(2020, 1, 17, 12), "BILL//seven_days"),
+        (1, dt(2020, 1, 17, 13), "BILL//seven_days_and_an_hour"),
+        (2, dt(2020, 1, 1), "LAB//no_death"),
+        (2, dt(2030, 1, 1), "LAB//no_death"),
+        (3, dt(2020, 1, 1), "MEDS_DEATH"),
+        (3, dt(2020, 1, 20), "LAB//between_deaths"),
+        (3, dt(2020, 2, 1), "MEDS_DEATH"),
+        (3, dt(2020, 2, 10), "LAB//after_both"),
+    ]
+    return pl.DataFrame(
+        rows,
+        schema={"subject_id": pl.Int64, "time": pl.Datetime("us"), "code": pl.String},
+        orient="row",
+    )
+
+
+@pytest.mark.parametrize(
+    "margin, after_death, subjects",
+    [
+        # Later than the death plus the margin: exactly one day after is not, a microsecond more is. Of two
+        # deaths the later one counts. The deaths themselves, births and untimed events never do.
+        (1, 5, 2),
+        (0, 6, 2),
+        (7, 2, 2),
+        (30, 0, 0),
+    ],
+)
+def test_events_after_death_are_counted(margin, after_death, subjects):
+    df = _after_death_events()
+    window = TimeWindow(report_after_death=True, death_margin_days=margin)
+    out, counts = filter_event_times(df, window)
+    assert (counts["after_death"], counts["after_death_subjects"]) == (
+        after_death,
+        subjects,
+    )
+    # Counted only: nothing is flagged or dropped, with either action.
+    assert out.equals(df) and counts["events_flagged"] == counts["events_dropped"] == 0
+    assert filter_event_times(df, window, action="report")[1] == counts
+
+
+def test_events_after_death_are_not_dropped_and_off_by_default():
+    df = _after_death_events()
+    _, counts = filter_event_times(df, TimeWindow(time_max=dt(2025, 1, 1)))
+    assert "after_death" not in counts and "after_death_subjects" not in counts
+    # With another rule that drops, the events after death stay, and are counted over all events: the one of
+    # 2030 is dropped for its time, and no subject of it has a death.
+    window = TimeWindow(time_max=dt(2020, 1, 16), report_after_death=True)
+    out, counts = filter_event_times(df, window)
+    assert counts["by_reason"] == {"after_max": 5}
+    assert (counts["after_death"], counts["after_death_subjects"]) == (5, 2)
+    assert "LAB//five_days" in out["code"] and "BILL//seven_days" not in out["code"]
+
+
+@pytest.mark.parametrize(
+    "per_shard, min_cell, recorded",
+    [
+        ([(6, 5), (6, 5)], 10, (12, 10)),
+        ([(6, 5), (6, 4)], 10, ("<10", "<10")),
+        ([(5, 5), (4, 5)], 10, ("<10", "<10")),
+        ([(0, 0), (0, 0)], 10, ("<10", "<10")),
+        ([(6, 5), (6, 4)], 1, (12, 9)),
+        ([(0, 0), (0, 0)], 1, (0, 0)),
+        ([(15, 12), (15, 12)], 20, (30, 24)),
+        ([(15, 12), (4, 7)], 20, ("<20", "<20")),
+    ],
+)
+def test_after_death_small_cells_are_withheld_in_the_record(
+    tmp_path: Path, per_shard, min_cell, recorded
+):
+    """The per-shard counts are exact; the record states them only as a cell of `min_cell` events and subjects."""
+    header = {
+        "check": "event_times",
+        "stage": "dq_filter_event_times",
+        "action": "report",
+        "settings": {"report_events_after_death": True, "min_cell": min_cell},
+    }
+    for shard, (events, subjects) in enumerate(per_shard):
+        counts = {
+            "events": 100,
+            "events_flagged": 3,
+            "after_death": events,
+            "after_death_subjects": subjects,
+        }
+        write_json_atomic(
+            tmp_path / f"train/{shard}.json", {**header, "counts": counts}
+        )
+    counts = merge_stage_counts(tmp_path)["counts"]
+    assert (counts["after_death"], counts["after_death_subjects"]) == recorded
+    # The counts of the other rules are recorded as before.
+    assert (counts["events"], counts["events_flagged"]) == (200, 6)
 
 
 def _write_meds(root: Path, shards: dict[str, pl.DataFrame]) -> None:

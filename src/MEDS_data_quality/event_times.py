@@ -332,9 +332,12 @@ def withhold_small_cells(counts: Mapping[str, Any], min_cell: int) -> dict[str, 
         {'events': 500}
     """
     out = dict(counts)
-    if all(key in out for key in AFTER_DEATH):
-        if min_cell > 1 and any(out[key] < min_cell for key in AFTER_DEATH):
-            out.update(dict.fromkeys(AFTER_DEATH, f"<{min_cell}"))
+    if (
+        min_cell > 1
+        and all(key in out for key in AFTER_DEATH)
+        and any(out[key] < min_cell for key in AFTER_DEATH)
+    ):
+        out.update(dict.fromkeys(AFTER_DEATH, f"<{min_cell}"))
     return out
 
 
