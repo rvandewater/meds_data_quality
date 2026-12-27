@@ -5,6 +5,10 @@
 #     ++stage_cfg.event_time_min=1900-01-01 ++stage_cfg.event_time_max=dataset_version \
 #     ++stage_cfg.drop_events_before_birth=true
 #
+# ++stage_cfg.report_events_after_death=true also counts the events more than death_margin_days (1) after the
+# subject's MEDS_DEATH, alone or with the rules above; the count is recorded only as a cell of at least 10 events
+# and 10 subjects (min_cell).
+#
 # Every rule is off by default; set at least one, as a `++stage_cfg.<option>=<value>` override. The output is a
 # complete MEDS dataset with the same events (the shards are rewritten unchanged), and the input's metadata/ with
 # the counts appended to dataset.json, under meds_data_quality.

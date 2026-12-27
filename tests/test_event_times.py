@@ -96,7 +96,7 @@ def test_filter_event_times_rules_and_counts(window, kept, by_group):
 
 def _after_death_events() -> pl.DataFrame:
     """Three subjects: one that died on 10 January 2020 at noon, with records around the death and the margins;
-    one without a death; one with two deaths a month apart."""
+    one without a death; one with two deaths a month apart and a birth after them."""
     death = dt(2020, 1, 10, 12)
     rows = [
         (1, None, "GENDER//F"),
@@ -115,6 +115,8 @@ def _after_death_events() -> pl.DataFrame:
         (3, dt(2020, 1, 20), "LAB//between_deaths"),
         (3, dt(2020, 2, 1), "MEDS_DEATH"),
         (3, dt(2020, 2, 10), "LAB//after_both"),
+        # A birth dated after the death is wrong, but it is the subject's anchor and is not counted.
+        (3, dt(2020, 2, 20), "MEDS_BIRTH"),
     ]
     return pl.DataFrame(
         rows,

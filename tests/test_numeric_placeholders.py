@@ -361,7 +361,7 @@ def _record(pipeline: str, source: Path, output: Path, *overrides: str) -> dict:
 
 def _check_planted(
     source: Path, planted: Path, out: Path, base: dict | None = None
-) -> None:
+) -> tuple[str, str, str]:
     """Both report pipelines over `planted` (`_plant` of the dataset in `source`) find what was planted, on top of
     what `source` holds (`base`: its two records with every cell listed; None: nothing)."""
     shards = {
@@ -447,6 +447,7 @@ def _check_planted(
     assert counts["after_death"] == events + 12
     assert subjects <= counts["after_death_subjects"] <= subjects + 12
     assert (counts["events_flagged"], counts["events_dropped"]) == (0, 0)
+    return first, second, third
 
 
 def test_report_pipelines_find_the_planted_faults(tmp_path: Path):
@@ -481,12 +482,50 @@ def test_report_pipelines_find_the_planted_faults(tmp_path: Path):
         record["counts"]["after_death_subjects"],
     ) == ("<10", "<10")
 
-    _check_planted(source, tmp_path / "planted", tmp_path)
+    first, second, third = _check_planted(source, tmp_path / "planted", tmp_path)
     after = json.loads(
         (tmp_path / "times" / meds.dataset_metadata_filepath).read_text()
     )
     assert after["meds_data_quality"][-1]["counts"]["after_death"] == 12
     assert after["meds_data_quality"][-1]["counts"]["after_death_subjects"] == 12
+
+    # The options reach the rule. With 1,000 listed as a placeholder it no longer shields the 9999 of the third
+    # code, and with the other values allowed up to 95% of a candidate it is flagged itself.
+    options = [
+        "++stage_cfg.placeholder_values=[1000]",
+        "++stage_cfg.max_other_ratio=0.95",
+        *ALL_CELLS,
+    ]
+    record = _record(
+        "numeric_placeholders_report.yaml",
+        tmp_path / "planted",
+        tmp_path / "options",
+        *options,
+    )
+    assert record["settings"] == {
+        "placeholder_values": [1000.0],
+        "min_nines": 4,
+        "max_other_ratio": 0.95,
+        "min_cell": 1,
+    }
+    assert [
+        (r["code"], r["value"], r["events"], r["subjects"])
+        for r in record["counts"]["by_code"]
+    ] == [
+        (first, PLACEHOLDER, 30, 12),
+        (second, PLACEHOLDER, 9, 9),
+        (third, 1000, 1, 1),
+        (third, 9999, 12, 12),
+    ]
+    # With seven nines needed, 9999 is a value like any other, far above 1,000.
+    record = _record(
+        "numeric_placeholders_report.yaml",
+        tmp_path / "planted",
+        tmp_path / "nines",
+        "++stage_cfg.min_nines=7",
+        *options,
+    )
+    assert [r["code"] for r in record["counts"]["by_code"]] == [first, second]
 
 
 def test_small_cells_need_the_public_data_option(tmp_path: Path):
