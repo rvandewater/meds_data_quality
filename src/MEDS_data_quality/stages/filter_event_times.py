@@ -10,20 +10,24 @@ schema (`meds.DataSchema`), as MEDS-Extract's `finalize_MEDS_data` writes them.
 from __future__ import annotations
 
 import logging
-import os
 from functools import partial
 from pathlib import Path
 from typing import Any
 
 import meds
 import polars as pl
-import pyarrow.parquet as pq
 from MEDS_transforms.mapreduce import map_stage
 from MEDS_transforms.stages import Stage
 
 from ..event_times import ACTIONS, filter_event_times, resolve_window
-from ..record import counts_dir, read_dataset_metadata, write_json_atomic
-from . import check_new_output, plain
+from ..record import (
+    MIN_CELL,
+    counts_dir,
+    read_dataset_metadata,
+    resolve_min_cell,
+    write_json_atomic,
+)
+from . import check_new_output, plain, write_meds_shard
 
 logger = logging.getLogger(__name__)
 
@@ -37,6 +41,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "drop_events_before_birth": False,
     "birth_margin_days": 0,
     "report_placeholder_birth_years": [1900],
+    "report_events_after_death": False,
+    "death_margin_days": 1,
+    "min_cell": MIN_CELL,
+    "public_data": False,
     "group_by": "source_block",
 }
 
@@ -56,14 +64,7 @@ def write_shard(
         counts_root / f"{shard}.json",
         {**header, "shard": shard.as_posix(), "counts": counts},
     )
-    table = meds.DataSchema.align(kept.to_arrow())
-    out_fp.parent.mkdir(parents=True, exist_ok=True)
-    staged = out_fp.with_suffix(f"{out_fp.suffix}.tmp")
-    try:
-        pq.write_table(table, staged)
-        os.replace(staged, out_fp)
-    finally:
-        staged.unlink(missing_ok=True)
+    write_meds_shard(kept, out_fp)
     reasons = ", ".join(f"{r} {n:,}" for r, n in counts["by_reason"].items()) or "none"
     logger.info(
         f"{shard}: {counts['events_flagged']:,} of {counts['events']:,} events flagged ({reasons}), "
@@ -85,6 +86,10 @@ def _main(cfg: Any) -> None:
       `MEDS_BIRTH` minus the margin, e.g. 270 to keep prenatal records (`before_birth`).
     - `report_placeholder_birth_years` ([1900]): flag nothing; count the subjects born in these years, or before
       `event_time_min`'s year.
+    - `report_events_after_death` and `death_margin_days` (1): flag nothing; count the timed events later than the
+      subject's latest `MEDS_DEATH` plus the margin, and their subjects (`after_death`, `after_death_subjects`).
+      They are never dropped, whatever `action` is. Both are recorded as `<10` unless both are at least
+      `min_cell` (10); a lower `min_cell` needs `public_data: true`.
     - `group_by` (`source_block`): also count by this column, up to its first `/` (the table of a
       `source_block`); a dataset without it is not grouped; null: no grouping.
 
@@ -108,16 +113,22 @@ def _main(cfg: Any) -> None:
         Path(stage_cfg.metadata_input_dir) / Path(meds.dataset_metadata_filepath).name
     )
     window = resolve_window(options, dataset)
-    if not window.active:
+    if not (window.active or window.report_after_death):
         raise ValueError(
-            f"{STAGE_NAME}: no rule is set. Set event_time_min, event_time_max or drop_events_before_birth."
+            f"{STAGE_NAME}: no rule is set. Set event_time_min, event_time_max, drop_events_before_birth or "
+            "report_events_after_death."
         )
     group_by = options["group_by"]
+    settings = {**window.to_dict(), "group_by": group_by}
+    if window.report_after_death:
+        settings["min_cell"] = resolve_min_cell(
+            options["min_cell"], options["public_data"], STAGE_NAME
+        )
     header = {
         "check": CHECK,
         "stage": cfg.stage,
         "action": action,
-        "settings": {**window.to_dict(), "group_by": group_by},
+        "settings": settings,
     }
 
     def compute(df):

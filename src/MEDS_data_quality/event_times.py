@@ -11,8 +11,11 @@ events before the subject's birth. These rules flag them; each is off unless set
   minus the margin (`before_birth`).
 
 `report_placeholder_birth_years` flags nothing: it counts the subjects born in these years, or before
-`event_time_min`'s year. Untimed (static) events and the `MEDS_BIRTH` and `MEDS_DEATH` events are never flagged,
-and no subject is dropped. An event that breaks several rules is counted once, under the first of `REASONS`.
+`event_time_min`'s year. `report_events_after_death` with `death_margin_days` flags nothing either: it counts the
+timed events later than the subject's `MEDS_DEATH` time plus the margin, and the subjects that have one
+(`after_death`, `after_death_subjects`), whatever the other rules say of them. Untimed (static) events and the
+`MEDS_BIRTH` and `MEDS_DEATH` events are never flagged or counted, and no subject is dropped. An event that breaks
+several rules is counted once, under the first of `REASONS`.
 
 `filter_event_times` applies the rules to one frame of events, such as a MEDS data shard; the
 `dq_filter_event_times` stage applies them to every shard of a dataset.
@@ -42,6 +45,9 @@ NO_GROUP = "<none>"
 #: The columns `flag_event_times` adds.
 REASON_COLUMN = "_dq_reason"
 GROUP_COLUMN = "_dq_group"
+AFTER_DEATH_COLUMN = "_dq_after_death"
+#: The counts of events after death and of their subjects: one cell, released or withheld together.
+AFTER_DEATH = ("after_death", "after_death_subjects")
 
 
 def _parse_time(value: Any, end_of_day: bool, option: str) -> datetime:
@@ -91,8 +97,9 @@ def _parse_time(value: Any, end_of_day: bool, option: str) -> datetime:
 @dataclass(frozen=True)
 class TimeWindow:
     """The resolved rules: `time_min` and `time_max` (None: no bound), `drop_before_birth` with
-    `birth_margin_days`, `placeholder_birth_years`, and `time_max_from` (`dataset_version` when `time_max` came
-    from it). `to_dict` gives the settings as they are recorded."""
+    `birth_margin_days`, `placeholder_birth_years`, `time_max_from` (`dataset_version` when `time_max` came
+    from it), and `report_after_death` with `death_margin_days`, which only counts. `to_dict` gives the settings as
+    they are recorded."""
 
     time_min: datetime | None = None
     time_max: datetime | None = None
@@ -100,6 +107,8 @@ class TimeWindow:
     birth_margin_days: int = 0
     placeholder_birth_years: tuple[int, ...] = field(default=(1900,))
     time_max_from: str | None = None
+    report_after_death: bool = False
+    death_margin_days: int = 1
 
     @property
     def active(self) -> bool:
@@ -118,6 +127,8 @@ class TimeWindow:
             "drop_events_before_birth": self.drop_before_birth,
             "birth_margin_days": self.birth_margin_days,
             "report_placeholder_birth_years": list(self.placeholder_birth_years),
+            "report_events_after_death": self.report_after_death,
+            "death_margin_days": self.death_margin_days,
         }
 
 
@@ -125,8 +136,9 @@ def resolve_window(
     options: Mapping[str, Any], dataset: Mapping[str, Any] | None = None
 ) -> TimeWindow:
     """The rules of the stage options `options` (`event_time_min`, `event_time_max`, `drop_events_before_birth`,
-    `birth_margin_days`, `report_placeholder_birth_years`; missing ones are off). `event_time_max: dataset_version`
-    takes `dataset`'s (`metadata/dataset.json`) `dataset_version`, which must then be an ISO date or datetime.
+    `birth_margin_days`, `report_placeholder_birth_years`, `report_events_after_death`, `death_margin_days`;
+    missing ones are off, and the death margin is then one day). `event_time_max: dataset_version` takes
+    `dataset`'s (`metadata/dataset.json`) `dataset_version`, which must then be an ISO date or datetime.
 
     Examples:
         >>> w = resolve_window({"event_time_min": "1900-01-01", "event_time_max": "dataset_version"},
@@ -145,6 +157,13 @@ def resolve_window(
         Traceback (most recent call last):
             ...
         ValueError: birth_margin_days: -1 is negative.
+        >>> w = resolve_window({"report_events_after_death": True})
+        >>> w.report_after_death, w.death_margin_days, w.active
+        (True, 1, False)
+        >>> resolve_window({"death_margin_days": -1})
+        Traceback (most recent call last):
+            ...
+        ValueError: death_margin_days: -1 is negative.
     """
     raw_max = options.get("event_time_max")
     time_max_from = None
@@ -169,6 +188,10 @@ def resolve_window(
     margin = int(options.get("birth_margin_days") or 0)
     if margin < 0:
         raise ValueError(f"birth_margin_days: {margin} is negative.")
+    death_margin = options.get("death_margin_days")
+    death_margin = 1 if death_margin is None else int(death_margin)
+    if death_margin < 0:
+        raise ValueError(f"death_margin_days: {death_margin} is negative.")
     return TimeWindow(
         time_min=_parse_time(options["event_time_min"], False, "event_time_min")
         if options.get("event_time_min") is not None
@@ -180,25 +203,28 @@ def resolve_window(
         birth_margin_days=margin,
         placeholder_birth_years=tuple(int(y) for y in years),
         time_max_from=time_max_from,
+        report_after_death=bool(options.get("report_events_after_death", False)),
+        death_margin_days=death_margin,
     )
 
 
 def flag_event_times(
     df: pl.DataFrame | pl.LazyFrame, window: TimeWindow, group_by: str | None = None
 ) -> pl.LazyFrame:
-    """`df` (MEDS events: `subject_id`, `time`, `code`) with two columns added, lazily and in order:
-    `REASON_COLUMN`, the first of `REASONS` the event breaks (null if none), and `GROUP_COLUMN`, the value of the
+    """`df` (MEDS events: `subject_id`, `time`, `code`) with three columns added, lazily and in order:
+    `REASON_COLUMN`, the first of `REASONS` the event breaks (null if none), `GROUP_COLUMN`, the value of the
     column `group_by` up to its first `/` (the table of a `source_block`, the prefix of a `code`; `NO_GROUP` when
-    null), or null when `group_by` is None or not a column of `df`.
+    null), or null when `group_by` is None or not a column of `df`, and `AFTER_DEATH_COLUMN`, whether the event
+    is later than the subject's death plus `death_margin_days` (false unless `report_after_death`).
 
-    A subject's birth is its earliest `MEDS_BIRTH` time in `df`, so a subject's events must all be in `df`, as in
-    a MEDS data shard; a subject without one has no event before birth.
+    A subject's birth is its earliest `MEDS_BIRTH` time in `df` and its death its latest `MEDS_DEATH` time, so a
+    subject's events must all be in `df`, as in a MEDS data shard; a subject without one has no event before
+    birth, or after death.
     """
     lf = df.lazy()
     t = pl.col("time")
-    reason = pl.when(t.is_null() | pl.col("code").is_in(PROTECTED_CODES)).then(
-        pl.lit(None, pl.String)
-    )
+    protected = t.is_null() | pl.col("code").is_in(PROTECTED_CODES)
+    reason = pl.when(protected).then(pl.lit(None, pl.String))
     if window.time_min is not None:
         reason = reason.when(t < window.time_min).then(pl.lit("before_min"))
     if window.time_max is not None:
@@ -218,7 +244,18 @@ def flag_event_times(
         )
     else:
         group = pl.lit(None, pl.String)
-    return lf.with_columns(reason.alias(REASON_COLUMN), group.alias(GROUP_COLUMN))
+    if window.report_after_death:
+        death = t.filter(pl.col("code") == meds.death_code).max().over("subject_id")
+        after_death = ~protected & (
+            t > death + pl.duration(days=window.death_margin_days)
+        ).fill_null(False)
+    else:
+        after_death = pl.lit(False)
+    return lf.with_columns(
+        reason.alias(REASON_COLUMN),
+        group.alias(GROUP_COLUMN),
+        after_death.alias(AFTER_DEATH_COLUMN),
+    )
 
 
 def count_flags(
@@ -226,7 +263,9 @@ def count_flags(
 ) -> dict[str, Any]:
     """The counts of a `flag_event_times` frame: `events`, `events_flagged`, flagged events `by_reason` and, if
     `grouped`, `by_group` (group, then reason), `placeholder_birth_year_subjects` (born in a
-    `placeholder_birth_years` year or before `time_min`'s year) and `subjects_all_events_flagged`."""
+    `placeholder_birth_years` year or before `time_min`'s year), `subjects_all_events_flagged` and, with
+    `report_after_death`, `after_death` and `after_death_subjects` (exact here; `withhold_small_cells` is applied
+    before they are recorded)."""
     flags = flagged.filter(pl.col(REASON_COLUMN).is_not_null())
     by_reason = flags.group_by(REASON_COLUMN).len()
     by_reason = dict(by_reason.iter_rows())
@@ -268,7 +307,35 @@ def count_flags(
         .filter(pl.col(REASON_COLUMN))
     )
     counts["subjects_all_events_flagged"] = int(emptied.height)
+    if window.report_after_death:
+        late = flagged.filter(pl.col(AFTER_DEATH_COLUMN))
+        counts["after_death"] = late.height
+        counts["after_death_subjects"] = late["subject_id"].n_unique()
     return counts
+
+
+def withhold_small_cells(counts: Mapping[str, Any], min_cell: int) -> dict[str, Any]:
+    """`counts` as they are recorded: `after_death` and `after_death_subjects` are both replaced by `<min_cell`
+    unless both are at least `min_cell` (no events is a small cell too). No other count holds them, so a withheld
+    cell cannot be worked out from a total. The other counts are kept as they are.
+
+    Examples:
+        >>> withhold_small_cells({"events": 500, "after_death": 12, "after_death_subjects": 12}, 10)
+        {'events': 500, 'after_death': 12, 'after_death_subjects': 12}
+        >>> withhold_small_cells({"events": 500, "after_death": 30, "after_death_subjects": 9}, 10)
+        {'events': 500, 'after_death': '<10', 'after_death_subjects': '<10'}
+        >>> withhold_small_cells({"events": 500, "after_death": 0, "after_death_subjects": 0}, 10)
+        {'events': 500, 'after_death': '<10', 'after_death_subjects': '<10'}
+        >>> withhold_small_cells({"events": 500, "after_death": 0, "after_death_subjects": 0}, 1)
+        {'events': 500, 'after_death': 0, 'after_death_subjects': 0}
+        >>> withhold_small_cells({"events": 500}, 10)
+        {'events': 500}
+    """
+    out = dict(counts)
+    if all(key in out for key in AFTER_DEATH):
+        if min_cell > 1 and any(out[key] < min_cell for key in AFTER_DEATH):
+            out.update(dict.fromkeys(AFTER_DEATH, f"<{min_cell}"))
+    return out
 
 
 def filter_event_times(
@@ -280,7 +347,8 @@ def filter_event_times(
 ) -> tuple[pl.DataFrame, dict[str, Any]]:
     """Apply `window` to the MEDS events `df`: with `action` `drop` the events it flags are dropped, with `report`
     they are only counted. Returns the events kept, in their order and with their columns, and the counts
-    (`count_flags`, plus `events_dropped`). `df` is collected once.
+    (`count_flags`, plus `events_dropped`). `df` is collected once. Events after death are counted over all of
+    `df` and never dropped.
 
     Examples:
         >>> from datetime import datetime as dt
@@ -304,6 +372,16 @@ def filter_event_times(
         >>> kept, counts = filter_event_times(df, window, group_by=None, action="report")
         >>> kept.equals(df), counts["events_flagged"], counts["events_dropped"], "by_group" in counts
         (True, 3, 0, False)
+
+    Events after death are only counted, here with a margin of one day; the death itself is never counted:
+        >>> df = pl.DataFrame({
+        ...     "subject_id": [1, 1, 1, 1, 2],
+        ...     "time": [dt(2020, 1, 1), dt(2020, 1, 1, 23), dt(2020, 1, 2), dt(2020, 1, 2, 0, 0, 1), dt(2020, 3, 1)],
+        ...     "code": ["MEDS_DEATH", "LOINC//1", "LOINC//2", "LOINC//3", "LOINC//4"],
+        ... })
+        >>> kept, counts = filter_event_times(df, TimeWindow(report_after_death=True))
+        >>> kept.equals(df), counts["after_death"], counts["after_death_subjects"], counts["events_flagged"]
+        (True, 1, 1, 0)
     """
     if action not in ACTIONS:
         raise ValueError(f"action must be one of {ACTIONS}, got {action!r}.")
@@ -315,4 +393,4 @@ def filter_event_times(
         flagged.filter(pl.col(REASON_COLUMN).is_null()) if action == "drop" else flagged
     )
     counts["events_dropped"] = flagged.height - kept.height
-    return kept.drop(REASON_COLUMN, GROUP_COLUMN), counts
+    return kept.drop(REASON_COLUMN, GROUP_COLUMN, AFTER_DEATH_COLUMN), counts

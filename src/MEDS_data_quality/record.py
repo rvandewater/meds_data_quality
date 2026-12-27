@@ -3,7 +3,14 @@
 A data stage writes the counts of each shard it checks to `<output_dir>/<stage>/dq_counts/<shard>.json`
 (`counts_dir`), before the shard itself, so every finished shard has its counts. The `dq_finalize_metadata` stage
 merges them (`merge_stage_counts`) into one record per stage and appends it to the list under `RECORD_KEY` in the
-output's `dataset.json`, keeping every other key. A record holds aggregate counts only: no subject, time or value.
+output's `dataset.json`, keeping every other key. A record holds aggregate counts only: no subject or time, and no
+value but a placeholder value that at least `min_cell` events of as many subjects share.
+
+Counts that are sums over shards are summed key by key. A check that must see the whole dataset before it decides
+(the numeric placeholders: the largest value of a code may be in another shard than its placeholder) also writes a
+table per shard, `<shard>.parquet`, beside its counts, and has a function in `FINISH` that turns the merged tables
+into the counts to record. `FINISH` is also where a check withholds its small cells: the per-shard files are exact
+and stay with the data, the record is what is read and passed on.
 
 The list keeps the records of earlier runs, so a dataset checked twice (say, reported, then dropped) shows both, in
 the order they were applied. As suMEDS does for its `sumeds_enrichment` record, the file is validated as MEDS
@@ -22,8 +29,9 @@ from typing import Any
 from uuid import uuid4
 
 import meds
+import polars as pl
 
-from . import __version__
+from . import __version__, event_times, numeric_values
 
 logger = logging.getLogger(__name__)
 
@@ -33,6 +41,37 @@ RECORD_KEY = "meds_data_quality"
 COUNTS_DIRNAME = "dq_counts"
 #: The keys a stage's per-shard counts must agree on to be merged.
 HEADER_KEYS = ("check", "stage", "action", "settings")
+#: The smallest cell a record states of the newer counts (events after death, placeholder values): this many
+#: events and this many subjects. A smaller `min_cell` is for public data.
+MIN_CELL = 10
+
+
+def resolve_min_cell(min_cell: Any, public_data: Any, stage: str) -> int:
+    """The stage option `min_cell` (None: `MIN_CELL`) as a number; below `MIN_CELL` only with `public_data`.
+
+    Examples:
+        >>> resolve_min_cell(None, False, "stage"), resolve_min_cell(20, False, "stage")
+        (10, 20)
+        >>> resolve_min_cell(1, True, "stage")
+        1
+        >>> resolve_min_cell(1, False, "stage")
+        Traceback (most recent call last):
+            ...
+        ValueError: stage: min_cell=1 would record cells of fewer than 10 events or subjects. That is for public data only; set public_data=true as well if the dataset is public.
+        >>> resolve_min_cell(0, True, "stage")
+        Traceback (most recent call last):
+            ...
+        ValueError: stage: min_cell must be at least 1, got 0.
+    """
+    min_cell = MIN_CELL if min_cell is None else int(min_cell)
+    if min_cell < 1:
+        raise ValueError(f"{stage}: min_cell must be at least 1, got {min_cell}.")
+    if min_cell < MIN_CELL and not public_data:
+        raise ValueError(
+            f"{stage}: min_cell={min_cell} would record cells of fewer than {MIN_CELL} events or subjects. That "
+            "is for public data only; set public_data=true as well if the dataset is public."
+        )
+    return min_cell
 
 
 def counts_dir(output_dir: str | Path, stage: str) -> Path:
@@ -80,9 +119,40 @@ def _sorted(counts: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def _finish_event_times(
+    counts: dict[str, Any], settings: Mapping[str, Any], directory: Path
+) -> dict[str, Any]:
+    return event_times.withhold_small_cells(counts, settings.get("min_cell", MIN_CELL))
+
+
+def _finish_numeric_placeholders(
+    counts: dict[str, Any], settings: Mapping[str, Any], directory: Path
+) -> dict[str, Any]:
+    tables = sorted(directory.rglob("*.parquet"))
+    if len(tables) != len(list(directory.rglob("*.json"))):
+        raise ValueError(
+            f"{directory} does not hold one value table (.parquet) per shard's counts (.json), so a run was "
+            f"interrupted or files were removed. Remove {directory} and the stage's output, and run the stage again."
+        )
+    merged = numeric_values.merge_counts(pl.scan_parquet(fp) for fp in tables)
+    flagged = numeric_values.flag_placeholders(merged, settings["max_other_ratio"])
+    return {
+        **counts,
+        **numeric_values.placeholder_report(flagged, settings["min_cell"]),
+    }
+
+
+#: Per `check`, what turns the summed counts (and the tables beside them) into the counts to record.
+FINISH = {
+    "event_times": _finish_event_times,
+    "numeric_placeholders": _finish_numeric_placeholders,
+}
+
+
 def merge_stage_counts(directory: Path) -> dict[str, Any] | None:
     """One record of the per-shard counts in `directory` (`counts_dir`): their common `HEADER_KEYS`, the summed
-    `counts`, the number of `shards`, this package's version and when it was recorded; None without counts."""
+    `counts` after the check's `FINISH`, the number of `shards`, this package's version and when it was recorded;
+    None without counts."""
     files = sorted(directory.rglob("*.json"))
     if not files:
         return None
@@ -100,6 +170,8 @@ def merge_stage_counts(directory: Path) -> dict[str, Any] | None:
                 "output, and run the stage again."
             )
         total = sum_counts(total, shard["counts"])
+    if (finish := FINISH.get(header["check"])) is not None:
+        total = finish(total, header["settings"] or {}, directory)
     return {
         **header,
         "counts": _sorted(total),
