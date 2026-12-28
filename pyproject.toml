@@ -27,6 +27,7 @@ dependencies = [
 ]
 
 [project.urls]
+Documentation = "https://www.rpvandewater.com/meds_data_quality/"
 Repository = "https://github.com/rvandewater/meds_data_quality"
 
 [project.entry-points."MEDS_transforms.stages"]
@@ -45,6 +46,11 @@ dev = [
     "pre-commit>=4.0",
     "pytest>=8",
     "ruff>=0.15.22",
+]
+# Zensical is in beta: its 0.x minors may be breaking.
+docs = [
+    "mkdocstrings-python>=2",
+    "zensical>=0.1.8,<0.2",
 ]
 
 [tool.pytest.ini_options]

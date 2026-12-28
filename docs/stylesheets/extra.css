@@ -1,0 +1,4 @@
+/* Keep option names in one piece in the tables. */
+.md-typeset td:first-child > code {
+  white-space: nowrap;
+}
