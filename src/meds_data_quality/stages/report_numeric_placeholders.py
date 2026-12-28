@@ -21,7 +21,7 @@ from MEDS_transforms.stages import Stage
 
 from ..numeric_values import MAX_OTHER_RATIO, MIN_NINES, count_values
 from ..record import MIN_CELL, counts_dir, resolve_min_cell, write_shard_counts
-from . import check_new_output, plain, write_meds_shard
+from . import check_new_output, copy_meds_shard, input_shard, plain, write_meds_shard
 
 logger = logging.getLogger(__name__)
 
@@ -75,27 +75,31 @@ def resolve_settings(options: dict[str, Any]) -> dict[str, Any]:
 
 def count_shard(
     df: pl.DataFrame | pl.LazyFrame, settings: dict[str, Any]
-) -> tuple[pl.DataFrame, pl.DataFrame, dict[str, int]]:
-    """A shard's events as they are, its `count_values` table and its totals. `df` is collected once."""
-    events = df.lazy().collect()
+) -> tuple[pl.LazyFrame, pl.DataFrame, dict[str, int]]:
+    """A shard's events as they are, its `count_values` table and its totals. Only the columns counted are loaded."""
+    events = df.lazy()
     table = count_values(
         events, settings["placeholder_values"], settings["min_nines"]
     ).collect()
-    counts = {"events": events.height, "numeric_events": int(table["events"].sum())}
+    counts = {
+        "events": events.select(pl.len()).collect().item(),
+        "numeric_events": int(table["events"].sum()),
+    }
     return events, table, counts
 
 
 def write_shard(
-    result: tuple[pl.DataFrame, pl.DataFrame, dict[str, int]],
+    result: tuple[pl.LazyFrame, pl.DataFrame, dict[str, int]],
     out_fp: Path,
     *,
-    data_root: Path,
+    stage_cfg: Any,
     counts_root: Path,
     header: dict[str, Any],
 ) -> None:
-    """Write a shard's value table and counts, then the shard (MEDS data schema), each through a staged file."""
+    """Write a shard's value table and counts, then the shard (MEDS data schema; copied if it can be), each through a
+    staged file."""
     events, table, counts = result
-    shard = out_fp.relative_to(data_root).with_suffix("")
+    shard = out_fp.relative_to(stage_cfg.output_dir).with_suffix("")
     # Not a .parquet file: the next stage takes every one in this stage's folder for a data shard.
     table_fp = counts_root / f"{shard}.arrow"
     table_fp.parent.mkdir(parents=True, exist_ok=True)
@@ -106,7 +110,8 @@ def write_shard(
     finally:
         staged.unlink(missing_ok=True)
     write_shard_counts(counts_root, shard.as_posix(), header, counts)
-    write_meds_shard(events, out_fp)
+    if not copy_meds_shard(input_shard(stage_cfg, out_fp), out_fp):
+        write_meds_shard(events.collect(), out_fp)
     # No count of candidates here: a shard's are small cells, and logs are read and passed on.
     logger.info(
         f"{shard}: {counts['numeric_events']:,} numeric values of {counts['events']:,} events counted."
@@ -152,7 +157,7 @@ def _main(cfg: Any) -> None:
         compute,
         write_fn=partial(
             write_shard,
-            data_root=Path(stage_cfg.output_dir),
+            stage_cfg=stage_cfg,
             counts_root=counts_dir(cfg.output_dir, cfg.stage),
             header=header,
         ),

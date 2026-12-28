@@ -10,7 +10,7 @@
 # and 10 subjects (min_cell).
 #
 # Every rule is off by default; set at least one, as a `++stage_cfg.<option>=<value>` override. The output is a
-# complete MEDS dataset with the same events (the shards are rewritten unchanged), and the input's metadata/ with
+# complete MEDS dataset with the same events (the shards are copied), and the input's metadata/ with
 # the counts appended to dataset.json, under meds_data_quality.
 description: >-
   Counts, without dropping them, the events with implausible times (before event_time_min, after

@@ -6,12 +6,18 @@ from pathlib import Path
 
 import meds
 import polars as pl
+import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 from conftest import run_pipeline, write_meds
 
-from meds_data_quality.event_times import TimeWindow, filter_event_times
+from meds_data_quality.event_times import (
+    TimeWindow,
+    check_event_times,
+    filter_event_times,
+)
 from meds_data_quality.record import merge_stage_counts, write_json_atomic
+from meds_data_quality.stages import copy_meds_shard
 from meds_data_quality.structure import problems
 
 
@@ -355,3 +361,50 @@ def test_a_placeholder_death_puts_no_event_after_it():
     _, counts = filter_event_times(df, window)
     assert counts["after_death"] == 0
     assert counts["anchors_outside_window"] == {"death_before_min": 1}
+
+
+def _shard(fp: Path, **columns) -> Path:
+    table = {
+        "subject_id": pa.array([1, 1], pa.int64()),
+        "time": pa.array([None, dt(2020, 1, 1)], pa.timestamp("us")),
+        "code": pa.array(["A", "B"], pa.string()),
+        "numeric_value": pa.array([None, 1.0], pa.float32()),
+        **columns,
+    }
+    pq.write_table(pa.table(table), fp)
+    return fp
+
+
+def test_a_shard_in_the_meds_schema_is_copied(tmp_path: Path):
+    source, out = _shard(tmp_path / "in.parquet"), tmp_path / "out" / "0.parquet"
+    assert copy_meds_shard(source, out)
+    assert out.read_bytes() == source.read_bytes()
+    assert [p.name for p in out.parent.iterdir()] == ["0.parquet"]
+
+
+@pytest.mark.parametrize(
+    "columns",
+    [
+        {"code": pa.array(["A", "B"], pa.large_string())},
+        {"numeric_value": pa.array([None, 1.0], pa.float64())},
+        {"code": pa.array(["A", None], pa.string())},
+        {"subject_id": pa.array([1, None], pa.int64())},
+    ],
+    ids=["code type", "value type", "null code", "null subject"],
+)
+def test_a_shard_that_does_not_conform_is_not_copied(tmp_path: Path, columns):
+    """`write_meds_shard` converts it, or stops on the null, as for any other shard."""
+    source, out = _shard(tmp_path / "in.parquet", **columns), tmp_path / "out.parquet"
+    assert not copy_meds_shard(source, out) and not out.exists()
+    assert not copy_meds_shard(None, out)
+
+
+def test_the_check_without_the_events_agrees_with_the_filter():
+    df = _after_death_events().with_columns(
+        source_block=pl.lit("lab/x"), extra=pl.lit(1)
+    )
+    window = TimeWindow(time_max=dt(2020, 1, 16), report_after_death=True)
+    kept, counts = filter_event_times(df, window)
+    keep, same = check_event_times(df.lazy(), window)
+    assert counts == same and df.filter(keep).equals(kept) and kept.height < df.height
+    assert check_event_times(df, window, action="report")[0] is None

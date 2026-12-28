@@ -42,9 +42,9 @@ nothing; `subjects_without_birth` counts the subjects it cannot check.
 - An event that breaks several rules is counted once, under the first of `before_min`, `after_max`, `before_birth`.
 - A subject's birth is its earliest `MEDS_BIRTH` time; a subject without one has no event before birth.
 
-Each shard is read lazily, flagged with Polars expressions, and collected once to be written, as MEDS-Transforms'
-own stages do. Its counts are written to `<output_dir>/<stage>/dq_counts/<shard>.json` before the shard, so every
-finished shard has its counts.
+Only the columns the rules read are loaded. A shard that keeps all its events is copied byte for byte when it is in the
+MEDS data schema already; any other is loaded whole and written anew. A shard's counts are written to
+`<output_dir>/<stage>/dq_counts/<shard>.json` before the shard, so every finished shard has its counts.
 
 ## When a flag is wrong
 

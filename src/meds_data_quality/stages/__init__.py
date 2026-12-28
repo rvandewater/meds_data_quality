@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -42,6 +43,35 @@ def write_meds_shard(df: pl.DataFrame, out_fp: Path) -> None:
         os.replace(staged, out_fp)
     finally:
         staged.unlink(missing_ok=True)
+
+
+def input_shard(stage_cfg: Any, out_fp: Path) -> Path | None:
+    """The input file of the output shard `out_fp`; None when the stage's events are only a part of it."""
+    if stage_cfg.get("train_only", False):
+        return None
+    return Path(stage_cfg.data_input_dir) / out_fp.relative_to(stage_cfg.output_dir)
+
+
+def copy_meds_shard(in_fp: Path | None, out_fp: Path) -> bool:
+    """Copy the shard `in_fp` to `out_fp` byte for byte, through a staged file, if `write_meds_shard` would write the
+    same table: its columns and types are those of the MEDS data schema and no required value is null. False, and
+    nothing written, otherwise."""
+    if in_fp is None or not in_fp.is_file():
+        return False
+    schema = pq.read_schema(in_fp)
+    if not meds.DataSchema.align(schema.empty_table()).schema.equals(schema):
+        return False
+    required = pl.scan_parquet(in_fp, glob=False).select("subject_id", "code")
+    if any(required.null_count().collect().row(0)):
+        return False
+    out_fp.parent.mkdir(parents=True, exist_ok=True)
+    staged = out_fp.with_suffix(f"{out_fp.suffix}.tmp")
+    try:
+        shutil.copyfile(in_fp, staged)
+        os.replace(staged, out_fp)
+    finally:
+        staged.unlink(missing_ok=True)
+    return True
 
 
 def plain(value: Any) -> Any:
