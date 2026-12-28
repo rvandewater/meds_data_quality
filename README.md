@@ -76,6 +76,15 @@ in 2122), scheduled appointments and planned ends after the export date, and eve
 | `report_placeholder_birth_years` | `[1900]`       | nothing: counts the subjects born in these years, or before `event_time_min`'s year                                                                                        |
 | `group_by`                       | `source_block` | nothing: also counts by this column, up to its first `/` (the table of a MEDS-Extract `source_block`, the prefix of a `code`); a dataset without the column is not grouped; `null`: no grouping |
 
+`birth_codes` (`[MEDS_BIRTH]`) and `death_codes` (`[MEDS_DEATH]`) name the birth and death events of a dataset that
+uses other codes, e.g. `'++stage_cfg.birth_codes=[SNOMED/3950001]'`. Without them `before_birth` finds no birth and flags
+nothing; `subjects_without_birth` counts the subjects it cannot check.
+
+- **Date-shifted datasets.** Many de-identified datasets move their dates, often into the 2100s. A calendar date is
+  no bound for them: leave `event_time_min` and `event_time_max` unset. `dq_finalize_metadata` stops a run that
+  dropped more than half of the events.
+- A birth or death outside `event_time_min` and `event_time_max` is kept and counted (`anchors_outside_window`). A
+  birth after `event_time_max` is not used to flag the subject's other events.
 - Every rule is off by default, and the stage stops with an error when none is set.
 - Untimed (static) events and the `MEDS_BIRTH` and `MEDS_DEATH` events are never flagged, and subjects are not
   filtered: the splits stay as they are. A subject without such events could lose all of its events;
@@ -93,7 +102,21 @@ Copies the input's metadata to the output, merges the per-shard counts of the da
 in the pipeline into one record each, and appends those to `dataset.json`. MEDS-Transforms passes only
 `codes.parquet` from one metadata stage to the next; when other metadata stages follow (such as suMEDS's), this stage
 writes `dataset.json` and the other files to the output's `metadata/` at once, so the last stage's `codes.parquet`
-lands beside them and `sumeds_enrich` records its enrichment in the same `dataset.json`. No options.
+lands beside them and `sumeds_enrich` records its enrichment in the same `dataset.json`.
+
+Before it writes anything, it checks the result, so a run that fails here leaves an output without a `dataset.json`:
+
+| Option              | Default | What it does                                                                               |
+| ------------------- | ------- | ------------------------------------------------------------------------------------------ |
+| `max_dropped_share` | `0.5`   | stops when a stage dropped more than this share of the events; `null`: no limit            |
+| `check_structure`   | `true`  | checks the structure of the resulting dataset and records it, as `check: structure`        |
+| `strict_structure`  | `false` | stops when the structure has a problem, instead of recording it and logging a warning      |
+
+The structure check reads three columns of one shard at a time. These counts are problems when they are not 0:
+`shards_with_other_columns` (or types), `shards_with_split_subjects` (a subject's events are not contiguous),
+`shards_not_sorted_by_time`, `subjects_in_several_shards`, `subjects_in_several_splits`, `subjects_without_split`,
+`subjects_in_another_split` (a shard outside the folder of their split) and `codes_without_metadata` (not in
+`codes.parquet`). It also counts the untimed events per code prefix, which only static facts should be.
 
 ## The record
 
@@ -118,10 +141,13 @@ since the record lives with the data; apply your small-cell rules before sharing
         "event_time_max_from": "dataset_version",
         "drop_events_before_birth": true,
         "birth_margin_days": 0,
+        "birth_codes": ["MEDS_BIRTH"],
+        "death_codes": ["MEDS_DEATH"],
         "report_placeholder_birth_years": [1900],
         "group_by": "source_block"
       },
       "counts": {
+        "anchors_outside_window": {"death_after_max": 3},
         "by_group": {
           "measurement": {"before_birth": 4, "before_min": 2},
           "observation": {"before_min": 3},
@@ -132,7 +158,9 @@ since the record lives with the data; apply your small-cell rules before sharing
         "events_dropped": 12,
         "events_flagged": 12,
         "placeholder_birth_year_subjects": 1,
-        "subjects_all_events_flagged": 0
+        "subjects": 3,
+        "subjects_all_events_flagged": 0,
+        "subjects_without_birth": 0
       },
       "shards": 2,
       "meds_data_quality_version": "0.1.0",
@@ -142,7 +170,7 @@ since the record lives with the data; apply your small-cell rules before sharing
 }
 ```
 
-With `action: report`, `events_dropped` is 0 and `events_flagged` says what `drop` would drop.
+A second record, with `check: structure`, follows it. With `action: report`, `events_dropped` is 0 and `events_flagged` says what `drop` would drop.
 
 ## In an ETL build
 
@@ -230,9 +258,6 @@ Checks and corrections:
 - **Placeholder values and dates**: sentinel numbers (`9999`, `-1`), and the share of dates at midnight or on the
   first of a month or year.
 - **Visit end before start**: for datasets with visit start and end codes, the codes given as options.
-- **Dataset-agnostic checks of OMOP_MEDS's post-check**: shards with the same schema, shards sorted by subject and
-  time, no subject in two splits, only static codes untimed, every code in `codes.parquet`. Most are assurances
-  (report only) rather than corrections.
 - **An in-place variant for ETL builds**: a metadata-registered post-stage that rewrites the finished shards, if
   checks inside `meds-extract-run` turn out to be needed.
 

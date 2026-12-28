@@ -10,9 +10,13 @@ events before the subject's birth. These rules flag them; each is off unless set
 - `drop_events_before_birth` with `birth_margin_days`: timed events earlier than the subject's `MEDS_BIRTH` time
   minus the margin (`before_birth`).
 
+`birth_codes` and `death_codes` name the birth and death events of a dataset that does not use the MEDS codes. A
+birth or death outside `event_time_min` and `event_time_max` is no evidence about the subject's other events: it is
+counted (`anchors_outside_window`), and such a birth is not used by the birth rule.
+
 `report_placeholder_birth_years` flags nothing: it counts the subjects born in these years, or before
-`event_time_min`'s year. Untimed (static) events and the `MEDS_BIRTH` and `MEDS_DEATH` events are never flagged,
-and no subject is dropped. An event that breaks several rules is counted once, under the first of `REASONS`.
+`event_time_min`'s year. Untimed (static) events and the birth and death events are never flagged, and no
+subject is dropped. An event that breaks several rules is counted once, under the first of `REASONS`.
 
 `filter_event_times` applies the rules to one frame of events, such as a MEDS data shard; the
 `dq_filter_event_times` stage applies them to every shard of a dataset. An ETL that rewrites its shards anyway can
@@ -34,8 +38,6 @@ import polars as pl
 CHECK = "event_times"
 #: Why an event is flagged, in the order the rules are checked.
 REASONS = ("before_min", "after_max", "before_birth")
-#: The codes that are never flagged: the subject's anchors.
-PROTECTED_CODES = (meds.birth_code, meds.death_code)
 #: What happens to flagged events: dropped, or only counted.
 ACTIONS = ("drop", "report")
 #: The `event_time_max` value that takes the dataset's `dataset_version`.
@@ -94,8 +96,8 @@ def _parse_time(value: Any, end_of_day: bool, option: str) -> datetime:
 @dataclass(frozen=True)
 class TimeWindow:
     """The resolved rules: `time_min` and `time_max` (None: no bound), `drop_before_birth` with
-    `birth_margin_days`, `placeholder_birth_years`, and `time_max_from` (`dataset_version` when `time_max` came
-    from it). `to_dict` gives the settings as they are recorded."""
+    `birth_margin_days`, the `birth_codes` and `death_codes`, `placeholder_birth_years`, and `time_max_from`
+    (`dataset_version` when `time_max` came from it). `to_dict` gives the settings as they are recorded."""
 
     time_min: datetime | None = None
     time_max: datetime | None = None
@@ -103,6 +105,8 @@ class TimeWindow:
     birth_margin_days: int = 0
     placeholder_birth_years: tuple[int, ...] = field(default=(1900,))
     time_max_from: str | None = None
+    birth_codes: tuple[str, ...] = (meds.birth_code,)
+    death_codes: tuple[str, ...] = (meds.death_code,)
 
     @property
     def active(self) -> bool:
@@ -113,6 +117,21 @@ class TimeWindow:
             or self.drop_before_birth
         )
 
+    @property
+    def protected_codes(self) -> tuple[str, ...]:
+        """The codes that are never flagged: the subject's birth and death."""
+        return (*self.birth_codes, *self.death_codes)
+
+    def anchor(self, codes: tuple[str, ...]) -> pl.Expr:
+        """The times of the events with one of `codes` that lie within the window; null for every other event."""
+        t = pl.col("time")
+        usable = pl.col("code").is_in(codes)
+        if self.time_min is not None:
+            usable = usable & (t >= self.time_min)
+        if self.time_max is not None:
+            usable = usable & (t <= self.time_max)
+        return pl.when(usable).then(t)
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "event_time_min": self.time_min.isoformat() if self.time_min else None,
@@ -120,16 +139,25 @@ class TimeWindow:
             "event_time_max_from": self.time_max_from,
             "drop_events_before_birth": self.drop_before_birth,
             "birth_margin_days": self.birth_margin_days,
+            "birth_codes": list(self.birth_codes),
+            "death_codes": list(self.death_codes),
             "report_placeholder_birth_years": list(self.placeholder_birth_years),
         }
+
+
+def _codes(options: Mapping[str, Any], option: str, default: str) -> tuple[str, ...]:
+    value = options.get(option)
+    codes = (value,) if isinstance(value, str) else tuple(value or (default,))
+    return tuple(str(code) for code in codes)
 
 
 def resolve_window(
     options: Mapping[str, Any], dataset: Mapping[str, Any] | None = None
 ) -> TimeWindow:
     """The rules of the stage options `options` (`event_time_min`, `event_time_max`, `drop_events_before_birth`,
-    `birth_margin_days`, `report_placeholder_birth_years`; missing ones are off). `event_time_max: dataset_version`
-    takes `dataset`'s (`metadata/dataset.json`) `dataset_version`, which must then be an ISO date or datetime.
+    `birth_margin_days`, `birth_codes`, `death_codes`, `report_placeholder_birth_years`; missing ones are off).
+    `event_time_max: dataset_version` takes `dataset`'s (`metadata/dataset.json`) `dataset_version`, which must then
+    be an ISO date or datetime.
 
     Examples:
         >>> w = resolve_window({"event_time_min": "1900-01-01", "event_time_max": "dataset_version"},
@@ -148,6 +176,8 @@ def resolve_window(
         Traceback (most recent call last):
             ...
         ValueError: birth_margin_days: -1 is negative.
+        >>> resolve_window({"birth_codes": "SNOMED/3950001"}).protected_codes
+        ('SNOMED/3950001', 'MEDS_DEATH')
     """
     raw_max = options.get("event_time_max")
     time_max_from = None
@@ -183,6 +213,8 @@ def resolve_window(
         birth_margin_days=margin,
         placeholder_birth_years=tuple(int(y) for y in years),
         time_max_from=time_max_from,
+        birth_codes=_codes(options, "birth_codes", meds.birth_code),
+        death_codes=_codes(options, "death_codes", meds.death_code),
     )
 
 
@@ -223,12 +255,12 @@ def flag_event_times(
     column `group_by` up to its first `/` (the table of a `source_block`, the prefix of a `code`; `NO_GROUP` when
     null), or null when `group_by` is None or not a column of `df`.
 
-    A subject's birth is its earliest `MEDS_BIRTH` time in `df`, so a subject's events must all be in `df`, as in
-    a MEDS data shard; a subject without one has no event before birth.
+    A subject's birth is its earliest birth event in `df` within the window, so a subject's events must all be in
+    `df`, as in a MEDS data shard; a subject without one has no event before birth.
     """
     lf = df.lazy()
     t = pl.col("time")
-    reason = pl.when(t.is_null() | pl.col("code").is_in(PROTECTED_CODES)).then(
+    reason = pl.when(t.is_null() | pl.col("code").is_in(window.protected_codes)).then(
         pl.lit(None, pl.String)
     )
     if window.time_min is not None:
@@ -236,7 +268,7 @@ def flag_event_times(
     if window.time_max is not None:
         reason = reason.when(t > window.time_max).then(pl.lit("after_max"))
     if window.drop_before_birth:
-        birth = t.filter(pl.col("code") == meds.birth_code).min().over("subject_id")
+        birth = window.anchor(window.birth_codes).min().over("subject_id")
         reason = reason.when(
             t < birth - pl.duration(days=window.birth_margin_days)
         ).then(pl.lit("before_birth"))
@@ -253,12 +285,29 @@ def flag_event_times(
     return lf.with_columns(reason.alias(REASON_COLUMN), group.alias(GROUP_COLUMN))
 
 
+def count_anchors_outside(events: pl.DataFrame, window: TimeWindow) -> dict[str, int]:
+    """The birth and death events outside the window, which are kept but not used, by kind and bound."""
+    t = pl.col("time")
+    counts = {}
+    for kind, codes in (("birth", window.birth_codes), ("death", window.death_codes)):
+        anchors = events.filter(pl.col("code").is_in(codes))
+        for reason, outside in (
+            ("before_min", None if window.time_min is None else t < window.time_min),
+            ("after_max", None if window.time_max is None else t > window.time_max),
+        ):
+            if outside is not None and (n := anchors.filter(outside).height):
+                counts[f"{kind}_{reason}"] = n
+    return counts
+
+
 def count_flags(
     flagged: pl.DataFrame, window: TimeWindow, grouped: bool
 ) -> dict[str, Any]:
     """The counts of a `flag_event_times` frame: `events`, `events_flagged`, flagged events `by_reason` and, if
     `grouped`, `by_group` (group, then reason), `placeholder_birth_year_subjects` (born in a
-    `placeholder_birth_years` year or before `time_min`'s year) and `subjects_all_events_flagged`."""
+    `placeholder_birth_years` year or before `time_min`'s year), `subjects_all_events_flagged`, `subjects` and
+    `subjects_without_birth` (for whom `before_birth` can flag nothing), `anchors_outside_window`
+    (`count_anchors_outside`)."""
     flags = flagged.filter(pl.col(REASON_COLUMN).is_not_null())
     by_reason = flags.group_by(REASON_COLUMN).len()
     by_reason = dict(by_reason.iter_rows())
@@ -281,7 +330,7 @@ def count_flags(
         }
     births = (
         flagged.filter(
-            (pl.col("code") == meds.birth_code) & pl.col("time").is_not_null()
+            pl.col("code").is_in(window.birth_codes) & pl.col("time").is_not_null()
         )
         .group_by("subject_id")
         .agg(year=pl.col("time").min().dt.year())
@@ -300,6 +349,9 @@ def count_flags(
         .filter(pl.col(REASON_COLUMN))
     )
     counts["subjects_all_events_flagged"] = int(emptied.height)
+    counts["subjects"] = flagged["subject_id"].n_unique()
+    counts["subjects_without_birth"] = counts["subjects"] - births.height
+    counts["anchors_outside_window"] = count_anchors_outside(flagged, window)
     return counts
 
 

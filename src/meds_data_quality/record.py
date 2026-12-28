@@ -125,10 +125,18 @@ def merge_stage_counts(directory: Path) -> dict[str, Any] | None:
                 "output, and run the stage again."
             )
         total = sum_counts(total, shard["counts"])
+    return make_record(header, total, len(files))
+
+
+def make_record(
+    header: Mapping[str, Any], counts: Mapping[str, Any], shards: int
+) -> dict[str, Any]:
+    """A record of `dataset.json`: `header` (`HEADER_KEYS`), the `counts` over `shards` shards, this package's version
+    and the time."""
     return {
         **header,
-        "counts": _sorted(total),
-        "shards": len(files),
+        "counts": _sorted(counts),
+        "shards": shards,
         "meds_data_quality_version": __version__,
         "recorded_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
     }

@@ -35,6 +35,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "event_time_max": None,
     "drop_events_before_birth": False,
     "birth_margin_days": 0,
+    "birth_codes": [meds.birth_code],
+    "death_codes": [meds.death_code],
     "report_placeholder_birth_years": [1900],
     "group_by": "source_block",
 }
@@ -78,13 +80,15 @@ def _main(cfg: Any) -> None:
       `dataset_version` takes the input's `dataset_version` (metadata/dataset.json), which must then be a date
       or datetime (`after_max`).
     - `drop_events_before_birth` and `birth_margin_days` (0): flag timed events earlier than the subject's
-      `MEDS_BIRTH` minus the margin, e.g. 270 to keep prenatal records (`before_birth`).
+      birth minus the margin, e.g. 270 to keep prenatal records (`before_birth`).
+    - `birth_codes` (`[MEDS_BIRTH]`) and `death_codes` (`[MEDS_DEATH]`): the codes of births and deaths, for a
+      dataset that uses others.
     - `report_placeholder_birth_years` ([1900]): flag nothing; count the subjects born in these years, or before
       `event_time_min`'s year.
     - `group_by` (`source_block`): also count by this column, up to its first `/` (the table of a
       `source_block`); a dataset without it is not grouped; null: no grouping.
 
-    Untimed events and `MEDS_BIRTH` and `MEDS_DEATH` events are never flagged, and no subject is dropped. An event
+    Untimed events and birth and death events are never flagged, and no subject is dropped. An event
     that breaks several rules is counted under the first of `before_min`, `after_max`, `before_birth`. The
     counts of each shard go to `<output_dir>/<stage>/dq_counts/`; `dq_finalize_metadata` records them in
     `metadata/dataset.json`.
