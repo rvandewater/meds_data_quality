@@ -8,7 +8,7 @@ value but a placeholder value that at least `min_cell` events of as many subject
 
 Counts that are sums over shards are summed key by key. A check that must see the whole dataset before it decides
 (the numeric placeholders: the largest value of a code may be in another shard than its placeholder) also writes a
-table per shard, `<shard>.parquet`, beside its counts, and has a function in `FINISH` that turns the merged tables
+table per shard, `<shard>.arrow`, beside its counts, and has a function in `FINISH` that turns the merged tables
 into the counts to record. `FINISH` is also where a check withholds its small cells: the per-shard files are exact
 and stay with the data, the record is what is read and passed on.
 
@@ -96,6 +96,31 @@ def write_json_atomic(
         staged.unlink(missing_ok=True)
 
 
+def write_shard_counts(
+    directory: str | Path,
+    shard: str,
+    header: Mapping[str, Any],
+    counts: Mapping[str, Any],
+) -> Path:
+    """Write the `counts` of the shard `shard` (its path under `data/` without `.parquet`, such as `train/0`) with
+    `header` (its `HEADER_KEYS`, e.g. `meds_data_quality.event_times.counts_header`) to `<directory>/<shard>.json`,
+    atomically; returns the file. Written before the shard itself, every shard written has its counts.
+
+    Examples:
+        >>> import tempfile
+        >>> with tempfile.TemporaryDirectory() as d:
+        ...     header = {"check": "c", "stage": "s", "action": "drop", "settings": {}}
+        ...     _ = write_shard_counts(d, "train/0", header, {"events": 3})
+        ...     _ = write_shard_counts(d, "held_out/0", header, {"events": 2})
+        ...     record = merge_stage_counts(Path(d))
+        >>> record["counts"], record["shards"]
+        ({'events': 5}, 2)
+    """
+    fp = Path(directory) / f"{shard}.json"
+    write_json_atomic(fp, {**header, "shard": shard, "counts": counts})
+    return fp
+
+
 def sum_counts(total: Mapping[str, Any], counts: Mapping[str, Any]) -> dict[str, Any]:
     """`total` plus `counts`, key by key, at any depth.
 
@@ -128,13 +153,13 @@ def _finish_event_times(
 def _finish_numeric_placeholders(
     counts: dict[str, Any], settings: Mapping[str, Any], directory: Path
 ) -> dict[str, Any]:
-    tables = sorted(directory.rglob("*.parquet"))
+    tables = sorted(directory.rglob("*.arrow"))
     if len(tables) != len(list(directory.rglob("*.json"))):
         raise ValueError(
-            f"{directory} does not hold one value table (.parquet) per shard's counts (.json), so a run was "
+            f"{directory} does not hold one value table (.arrow) per shard's counts (.json), so a run was "
             f"interrupted or files were removed. Remove {directory} and the stage's output, and run the stage again."
         )
-    merged = numeric_values.merge_counts(pl.scan_parquet(fp) for fp in tables)
+    merged = numeric_values.merge_counts(pl.scan_ipc(fp) for fp in tables)
     flagged = numeric_values.flag_placeholders(merged, settings["max_other_ratio"])
     return {
         **counts,
@@ -172,10 +197,18 @@ def merge_stage_counts(directory: Path) -> dict[str, Any] | None:
         total = sum_counts(total, shard["counts"])
     if (finish := FINISH.get(header["check"])) is not None:
         total = finish(total, header["settings"] or {}, directory)
+    return make_record(header, total, len(files))
+
+
+def make_record(
+    header: Mapping[str, Any], counts: Mapping[str, Any], shards: int
+) -> dict[str, Any]:
+    """A record of `dataset.json`: `header` (`HEADER_KEYS`), the `counts` over `shards` shards, this package's version
+    and the time."""
     return {
         **header,
-        "counts": _sorted(total),
-        "shards": len(files),
+        "counts": _sorted(counts),
+        "shards": shards,
         "meds_data_quality_version": __version__,
         "recorded_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
@@ -199,15 +232,44 @@ def read_dataset_metadata(path: Path) -> tuple[dict[str, Any], int | None, bool]
     return metadata, 2 if "\n" in text.strip() else None, text.endswith("\n")
 
 
+def _header(record: Any) -> dict[str, Any] | None:
+    return (
+        {k: record.get(k) for k in HEADER_KEYS} if isinstance(record, Mapping) else None
+    )
+
+
 def append_records(
-    source: Path, destination: Path, records: list[dict[str, Any]]
+    source: Path,
+    destination: Path,
+    records: list[dict[str, Any]],
+    *,
+    replace: bool = False,
 ) -> dict[str, Any]:
     """Write `source`'s dataset metadata to `destination` (which may be `source`) with `records` appended to the
-    list under `RECORD_KEY`, keeping every other key and the file's layout. Returns the metadata written."""
+    list under `RECORD_KEY`, keeping every other key and the file's layout. Returns the metadata written.
+
+    With `replace`, an earlier record with the same `HEADER_KEYS` (check, stage, action and settings) as one of
+    `records` is dropped first: a stage that records into the dataset it changes in place (such as an ETL that
+    applies a check while it builds) records once, however often it runs. Records of other runs are kept.
+
+    Examples:
+        >>> import tempfile
+        >>> header = {"check": "event_times", "stage": "s", "action": "drop", "settings": {}}
+        >>> with tempfile.TemporaryDirectory() as d:
+        ...     fp = Path(d, "dataset.json")
+        ...     _ = fp.write_text(json.dumps({"dataset_name": "x"}))
+        ...     _ = append_records(fp, fp, [{**header, "counts": {"events": 1}}], replace=True)
+        ...     metadata = append_records(fp, fp, [{**header, "counts": {"events": 2}}], replace=True)
+        >>> [r["counts"] for r in metadata[RECORD_KEY]]
+        [{'events': 2}]
+    """
     metadata, indent, newline = read_dataset_metadata(source)
     earlier = metadata.get(RECORD_KEY) or []
     if not isinstance(earlier, list):
         earlier = [earlier]
+    if replace:
+        headers = [_header(r) for r in records]
+        earlier = [r for r in earlier if _header(r) not in headers]
     metadata = {**metadata, RECORD_KEY: [*earlier, *records]}
     meds.DatasetMetadataSchema.validate(metadata)
     write_json_atomic(destination, metadata, indent, newline)

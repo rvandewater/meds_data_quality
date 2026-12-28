@@ -1,7 +1,7 @@
 # Count, per code, the numeric values that look like placeholders in an existing MEDS dataset, without changing
 # them:
 #
-#   MEDS_transform-pipeline pkg://MEDS_data_quality.pipelines.numeric_placeholders_report.yaml --overrides \
+#   MEDS_transform-pipeline pkg://meds_data_quality.pipelines.numeric_placeholders_report.yaml --overrides \
 #     input_dir=/path/to/MEDS output_dir=/path/to/MEDS_checked \
 #     ++stage_cfg.placeholder_values=[9999999]
 #

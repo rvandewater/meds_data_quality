@@ -14,9 +14,9 @@ import meds
 import polars as pl
 import pyarrow.parquet as pq
 import pytest
-from test_event_times import _write_meds
+from conftest import write_meds
 
-from MEDS_data_quality.numeric_values import (
+from meds_data_quality.numeric_values import (
     count_values,
     flag_placeholders,
     merge_counts,
@@ -25,7 +25,7 @@ from MEDS_data_quality.numeric_values import (
 )
 
 PLACEHOLDER = 9999999
-PIPELINES = "pkg://MEDS_data_quality.pipelines."
+PIPELINES = "pkg://meds_data_quality.pipelines."
 DEMOS = [
     Path(p) for p in os.environ.get("MEDS_DQ_PUBLIC_DEMOS", "").split(os.pathsep) if p
 ]
@@ -347,15 +347,18 @@ def _record(pipeline: str, source: Path, output: Path, *overrides: str) -> dict:
         p.relative_to(output / "data") for p in (output / "data").rglob("*.parquet")
     )
     for shard in shards:
-        assert pl.read_parquet(output / "data" / shard).equals(
-            pl.read_parquet(source / "data" / shard)
-        ), shard
+        given = pl.read_parquet(source / "data" / shard)
+        written = pl.read_parquet(output / "data" / shard)
+        # The MEDS columns are written first, wherever the input has them.
+        assert sorted(written.columns) == sorted(given.columns), shard
+        assert written.select(given.columns).equals(given), shard
     before = json.loads((source / meds.dataset_metadata_filepath).read_text())
     after = json.loads((output / meds.dataset_metadata_filepath).read_text())
     meds.DatasetMetadataSchema.validate(after)
     earlier = before.get("meds_data_quality", [])
     assert after["meds_data_quality"][: len(earlier)] == earlier
-    [record] = after["meds_data_quality"][len(earlier) :]
+    record, structure = after["meds_data_quality"][len(earlier) :]
+    assert structure["check"] == "structure"
     return record
 
 
@@ -396,10 +399,14 @@ def _check_planted(
         "events": 30,
         "subjects": 12,
     }
-    all_values = pl.concat(shards.values()).filter(
+    all_values = pl.concat(planted_shards.values()).filter(
         (pl.col("code") == first) & pl.col("numeric_value").is_finite()
     )
-    assert row["share_of_code_events"] == round(30 / all_values.height, 4)
+    others = all_values.filter(pl.col("numeric_value") != PLACEHOLDER)
+    # The share is withheld when the code's other values are a small cell themselves.
+    shown = min(others.height, others["subject_id"].n_unique()) >= 10
+    share = round(30 / all_values.height, 4) if shown else None
+    assert row["share_of_code_events"] == share
     assert sorted(r["code"] for r in counts["by_code"]) == sorted(
         [first, *(r["code"] for r in kept)]
     )
@@ -452,7 +459,7 @@ def _check_planted(
 
 def test_report_pipelines_find_the_planted_faults(tmp_path: Path):
     source = tmp_path / "meds"
-    _write_meds(source, _synthetic())
+    write_meds(source, _synthetic())
     # The synthetic dataset itself has neither fault: nothing to list, and the empty cell is withheld.
     record = _record(
         "numeric_placeholders_report.yaml", source, tmp_path / "clean_values"
@@ -486,8 +493,8 @@ def test_report_pipelines_find_the_planted_faults(tmp_path: Path):
     after = json.loads(
         (tmp_path / "times" / meds.dataset_metadata_filepath).read_text()
     )
-    assert after["meds_data_quality"][-1]["counts"]["after_death"] == 12
-    assert after["meds_data_quality"][-1]["counts"]["after_death_subjects"] == 12
+    assert after["meds_data_quality"][-2]["counts"]["after_death"] == 12
+    assert after["meds_data_quality"][-2]["counts"]["after_death_subjects"] == 12
 
     # The options reach the rule. With 1,000 listed as a placeholder it no longer shields the 9999 of the third
     # code, and with the other values allowed up to 95% of a candidate it is flagged itself.
@@ -530,7 +537,7 @@ def test_report_pipelines_find_the_planted_faults(tmp_path: Path):
 
 def test_small_cells_need_the_public_data_option(tmp_path: Path):
     source = tmp_path / "meds"
-    _write_meds(source, _synthetic())
+    write_meds(source, _synthetic())
     for pipeline, overrides in (
         ("numeric_placeholders_report.yaml", []),
         ("event_times_report.yaml", ["++stage_cfg.report_events_after_death=true"]),
@@ -574,3 +581,32 @@ def test_public_demo(demo: Path, tmp_path: Path):
     if demo == DEMOS[0]:
         base = {"values": values["counts"], "times": times["counts"]}
         _check_planted(demo, tmp_path / "planted", tmp_path, base)
+
+
+@pytest.mark.parametrize("placeholders_first", [False, True])
+def test_the_checks_run_together_in_any_order(tmp_path: Path, placeholders_first):
+    """The tables of the placeholder check, in its stage's folder, are not taken for data by the next stage or the
+    structure check; also when the last data stage is not the last of the data quality stages."""
+    source, output = tmp_path / "meds", tmp_path / "out"
+    write_meds(source, _synthetic())
+    checks = ["  - dq_filter_event_times:\n      action: report\n      report_events_after_death: true\n",
+              "  - dq_report_numeric_placeholders\n"]  # fmt: skip
+    if placeholders_first:
+        checks.reverse()
+    pipeline = tmp_path / "pipeline.yaml"
+    pipeline.write_text(
+        "input_dir: ???\noutput_dir: ???\nstages:\n" + "".join(checks) + "  - dq_finalize_metadata\n"
+    )  # fmt: skip
+    run = subprocess.run(
+        ["MEDS_transform-pipeline", str(pipeline), "--overrides", f"input_dir={source}", f"output_dir={output}"],
+        capture_output=True, text=True, check=False,
+    )  # fmt: skip
+    log = output / ".logs" / "pipeline.log"
+    assert run.returncode == 0, run.stderr + (log.read_text() if log.is_file() else "")
+    shards = {p.relative_to(source / "data") for p in (source / "data").rglob("*.parquet")}  # fmt: skip
+    assert {p.relative_to(output / "data") for p in (output / "data").rglob("*.parquet")} == shards  # fmt: skip
+    records = json.loads((output / meds.dataset_metadata_filepath).read_text())
+    found = {r["check"]: r["counts"] for r in records["meds_data_quality"]}
+    assert set(found) == {"event_times", "numeric_placeholders", "structure"}
+    events = sum(df.height for df in _synthetic().values())
+    assert {c["events"] for c in found.values()} == {events}

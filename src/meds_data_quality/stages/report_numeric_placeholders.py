@@ -1,9 +1,9 @@
 """The `dq_report_numeric_placeholders` stage: count the numeric values that look like placeholders, per code.
 
 A MEDS-Transforms data stage like `dq_filter_event_times`, but it only reports: every shard is written to the
-stage's output as it is. The rule is that of `MEDS_data_quality.numeric_values`. It needs the whole dataset (the
+stage's output as it is. The rule is that of `meds_data_quality.numeric_values`. It needs the whole dataset (the
 largest value of a code may be in another shard than its placeholder), so each shard's counts go to
-`<output_dir>/<stage>/dq_counts/` in two files, before the shard is written: `<shard>.parquet`, a row per code and
+`<output_dir>/<stage>/dq_counts/` in two files, before the shard is written: `<shard>.arrow`, a row per code and
 candidate value and a row per code for its other values, and `<shard>.json`, the header and the totals.
 `dq_finalize_metadata` merges them, decides, and records the result in `metadata/dataset.json`.
 """
@@ -20,7 +20,7 @@ from MEDS_transforms.mapreduce import map_stage
 from MEDS_transforms.stages import Stage
 
 from ..numeric_values import MAX_OTHER_RATIO, MIN_NINES, count_values
-from ..record import MIN_CELL, counts_dir, resolve_min_cell, write_json_atomic
+from ..record import MIN_CELL, counts_dir, resolve_min_cell, write_shard_counts
 from . import check_new_output, plain, write_meds_shard
 
 logger = logging.getLogger(__name__)
@@ -96,18 +96,16 @@ def write_shard(
     """Write a shard's value table and counts, then the shard (MEDS data schema), each through a staged file."""
     events, table, counts = result
     shard = out_fp.relative_to(data_root).with_suffix("")
-    table_fp = counts_root / f"{shard}.parquet"
+    # Not a .parquet file: the next stage takes every one in this stage's folder for a data shard.
+    table_fp = counts_root / f"{shard}.arrow"
     table_fp.parent.mkdir(parents=True, exist_ok=True)
-    staged = table_fp.with_suffix(".parquet.tmp")
+    staged = table_fp.with_suffix(".arrow.tmp")
     try:
-        table.write_parquet(staged)
+        table.write_ipc(staged)
         staged.replace(table_fp)
     finally:
         staged.unlink(missing_ok=True)
-    write_json_atomic(
-        counts_root / f"{shard}.json",
-        {**header, "shard": shard.as_posix(), "counts": counts},
-    )
+    write_shard_counts(counts_root, shard.as_posix(), header, counts)
     write_meds_shard(events, out_fp)
     # No count of candidates here: a shard's are small cells, and logs are read and passed on.
     logger.info(

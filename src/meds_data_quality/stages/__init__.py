@@ -1,4 +1,4 @@
-"""The MEDS-Transforms stages of MEDS-data-quality, registered in the `MEDS_transforms.stages` entry-point group.
+"""The MEDS-Transforms stages of meds_data_quality, registered in the `MEDS_transforms.stages` entry-point group.
 
 - `dq_filter_event_times` (data stage): drops, or only counts, events with implausible times in every shard.
 - `dq_report_numeric_placeholders` (data stage): counts numeric values that look like placeholders, per code.
