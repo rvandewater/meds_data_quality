@@ -1,5 +1,5 @@
 [project]
-name = "MEDS-data-quality"
+name = "meds_data_quality"
 version = "0.1.0"
 description = "Data quality checks, corrections and assurances for MEDS datasets, as MEDS-Transforms stages"
 readme = "README.md"
@@ -27,24 +27,31 @@ dependencies = [
 ]
 
 [project.urls]
-Repository = "https://github.com/rvandewater/MEDS_data_quality"
+Documentation = "https://www.rpvandewater.com/meds_data_quality/"
+Repository = "https://github.com/rvandewater/meds_data_quality"
 
 [project.entry-points."MEDS_transforms.stages"]
-dq_filter_event_times = "MEDS_data_quality.stages.filter_event_times:main"
-dq_finalize_metadata = "MEDS_data_quality.stages.finalize_metadata:main"
+dq_filter_event_times = "meds_data_quality.stages.filter_event_times:main"
+dq_finalize_metadata = "meds_data_quality.stages.finalize_metadata:main"
+dq_report_numeric_placeholders = "meds_data_quality.stages.report_numeric_placeholders:main"
 
 [build-system]
 requires = ["uv_build>=0.11.15,<0.12.0"]
 build-backend = "uv_build"
 
 [tool.uv.build-backend]
-module-name = "MEDS_data_quality"
+module-name = "meds_data_quality"
 
 [dependency-groups]
 dev = [
     "pre-commit>=4.0",
     "pytest>=8",
     "ruff>=0.15.22",
+]
+# Zensical is in beta: its 0.x minors may be breaking.
+docs = [
+    "mkdocstrings-python>=2",
+    "zensical>=0.1.8,<0.2",
 ]
 
 [tool.pytest.ini_options]

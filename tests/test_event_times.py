@@ -1,7 +1,6 @@
 """The implausible event times: the per-frame rules, and the `event_times` pipelines over a synthetic MEDS dataset."""
 
 import json
-import subprocess
 from datetime import datetime as dt
 from pathlib import Path
 
@@ -9,8 +8,11 @@ import meds
 import polars as pl
 import pyarrow.parquet as pq
 import pytest
+from conftest import run_pipeline, write_meds
 
-from MEDS_data_quality.event_times import TimeWindow, filter_event_times
+from meds_data_quality.event_times import TimeWindow, filter_event_times
+from meds_data_quality.record import merge_stage_counts, write_json_atomic
+from meds_data_quality.structure import problems
 
 
 def _events(subject: int, birth: dt) -> pl.DataFrame:
@@ -93,47 +95,111 @@ def test_filter_event_times_rules_and_counts(window, kept, by_group):
     assert counts["subjects_all_events_flagged"] == 0
 
 
-def _write_meds(root: Path, shards: dict[str, pl.DataFrame]) -> None:
-    """A synthetic MEDS dataset in `root`, in the MEDS schemas."""
-    for name, df in shards.items():
-        (root / "data" / name).parent.mkdir(parents=True, exist_ok=True)
-        pq.write_table(meds.DataSchema.align(df.to_arrow()), root / "data" / name)
-    (root / "metadata").mkdir()
-    codes = sorted(set(pl.concat(shards.values())["code"]))
-    pq.write_table(
-        meds.CodeMetadataSchema.align(
-            pl.DataFrame(
-                {
-                    "code": codes,
-                    "description": codes,
-                    "parent_codes": [None] * len(codes),
-                }
-            ).to_arrow()
-        ),
-        root / meds.code_metadata_filepath,
-    )
-    splits = [
-        (s, name.split("/")[0])
-        for name, df in shards.items()
-        for s in df["subject_id"].unique()
+def _after_death_events() -> pl.DataFrame:
+    """Three subjects: one that died on 10 January 2020 at noon, with records around the death and the margins;
+    one without a death; one with two deaths a month apart and a birth after them."""
+    death = dt(2020, 1, 10, 12)
+    rows = [
+        (1, None, "GENDER//F"),
+        (1, dt(1950, 1, 1), "MEDS_BIRTH"),
+        (1, dt(2020, 1, 9), "LAB//before"),
+        (1, death, "MEDS_DEATH"),
+        (1, death, "LAB//at_death"),
+        (1, dt(2020, 1, 11, 12), "LAB//one_day"),
+        (1, dt(2020, 1, 11, 12, 0, 0, 1), "LAB//one_day_and_a_bit"),
+        (1, dt(2020, 1, 15, 12), "LAB//five_days"),
+        (1, dt(2020, 1, 17, 12), "BILL//seven_days"),
+        (1, dt(2020, 1, 17, 13), "BILL//seven_days_and_an_hour"),
+        (2, dt(2020, 1, 1), "LAB//no_death"),
+        (2, dt(2030, 1, 1), "LAB//no_death"),
+        (3, dt(2020, 1, 1), "MEDS_DEATH"),
+        (3, dt(2020, 1, 20), "LAB//between_deaths"),
+        (3, dt(2020, 2, 1), "MEDS_DEATH"),
+        (3, dt(2020, 2, 10), "LAB//after_both"),
+        # A birth dated after the death is wrong, but it is the subject's anchor and is not counted.
+        (3, dt(2020, 2, 20), "MEDS_BIRTH"),
     ]
-    pq.write_table(
-        meds.SubjectSplitSchema.align(
-            pl.DataFrame(
-                splits, schema=["subject_id", "split"], orient="row"
-            ).to_arrow()
-        ),
-        root / meds.subject_splits_filepath,
+    return pl.DataFrame(
+        rows,
+        schema={"subject_id": pl.Int64, "time": pl.Datetime("us"), "code": pl.String},
+        orient="row",
     )
-    (root / meds.dataset_metadata_filepath).write_text(
-        json.dumps(
-            {
-                "dataset_name": "synthetic",
-                "dataset_version": "2026-12-11",
-                "etl_name": "test",
-            }
+
+
+@pytest.mark.parametrize(
+    "margin, after_death, subjects",
+    [
+        # Later than the death plus the margin: exactly one day after is not, a microsecond more is. Of two
+        # deaths the later one counts. The deaths themselves, births and untimed events never do.
+        (1, 5, 2),
+        (0, 6, 2),
+        (7, 2, 2),
+        (30, 0, 0),
+    ],
+)
+def test_events_after_death_are_counted(margin, after_death, subjects):
+    df = _after_death_events()
+    window = TimeWindow(report_after_death=True, death_margin_days=margin)
+    out, counts = filter_event_times(df, window)
+    assert (counts["after_death"], counts["after_death_subjects"]) == (
+        after_death,
+        subjects,
+    )
+    # Counted only: nothing is flagged or dropped, with either action.
+    assert out.equals(df) and counts["events_flagged"] == counts["events_dropped"] == 0
+    assert filter_event_times(df, window, action="report")[1] == counts
+
+
+def test_events_after_death_are_not_dropped_and_off_by_default():
+    df = _after_death_events()
+    _, counts = filter_event_times(df, TimeWindow(time_max=dt(2025, 1, 1)))
+    assert "after_death" not in counts and "after_death_subjects" not in counts
+    # With another rule that drops, the events after death stay, and are counted over all events: the one of
+    # 2030 is dropped for its time, and no subject of it has a death.
+    window = TimeWindow(time_max=dt(2020, 1, 16), report_after_death=True)
+    out, counts = filter_event_times(df, window)
+    assert counts["by_reason"] == {"after_max": 5}
+    assert (counts["after_death"], counts["after_death_subjects"]) == (5, 2)
+    assert "LAB//five_days" in out["code"] and "BILL//seven_days" not in out["code"]
+
+
+@pytest.mark.parametrize(
+    "per_shard, min_cell, recorded",
+    [
+        ([(6, 5), (6, 5)], 10, (12, 10)),
+        ([(6, 5), (6, 4)], 10, ("<10", "<10")),
+        ([(5, 5), (4, 5)], 10, ("<10", "<10")),
+        ([(0, 0), (0, 0)], 10, ("<10", "<10")),
+        ([(6, 5), (6, 4)], 1, (12, 9)),
+        ([(0, 0), (0, 0)], 1, (0, 0)),
+        ([(15, 12), (15, 12)], 20, (30, 24)),
+        ([(15, 12), (4, 7)], 20, ("<20", "<20")),
+    ],
+)
+def test_after_death_small_cells_are_withheld_in_the_record(
+    tmp_path: Path, per_shard, min_cell, recorded
+):
+    """The per-shard counts are exact; the record states them only as a cell of `min_cell` events and subjects."""
+    header = {
+        "check": "event_times",
+        "stage": "dq_filter_event_times",
+        "action": "report",
+        "settings": {"report_events_after_death": True, "min_cell": min_cell},
+    }
+    for shard, (events, subjects) in enumerate(per_shard):
+        counts = {
+            "events": 100,
+            "events_flagged": 3,
+            "after_death": events,
+            "after_death_subjects": subjects,
+        }
+        write_json_atomic(
+            tmp_path / f"train/{shard}.json", {**header, "counts": counts}
         )
-    )
+    counts = merge_stage_counts(tmp_path)["counts"]
+    assert (counts["after_death"], counts["after_death_subjects"]) == recorded
+    # The counts of the other rules are recorded as before.
+    assert (counts["events"], counts["events_flagged"]) == (200, 6)
 
 
 @pytest.mark.parametrize("action", ["drop", "report"])
@@ -146,20 +212,13 @@ def test_event_times_pipeline(tmp_path: Path, action: str):
         "held_out/0.parquet": _events(3, dt(1985, 7, 1)),
     }
     source, output = tmp_path / "meds", tmp_path / "checked"
-    _write_meds(source, shards)
+    write_meds(source, shards)
     pipeline = "event_times.yaml" if action == "drop" else "event_times_report.yaml"
-    run = subprocess.run(
-        [
-            "MEDS_transform-pipeline", f"pkg://MEDS_data_quality.pipelines.{pipeline}", "--overrides",
-            f"input_dir={source}", f"output_dir={output}",
-            "++stage_cfg.event_time_min=1900-01-01", "++stage_cfg.event_time_max=dataset_version",
-            "++stage_cfg.drop_events_before_birth=true",
-        ],
-        capture_output=True,
-        text=True,
+    run = run_pipeline(
+        pipeline, source, output,
+        "event_time_min=1900-01-01", "event_time_max=dataset_version", "drop_events_before_birth=true",
     )  # fmt: skip
-    log = output / ".logs" / "pipeline.log"
-    assert run.returncode == 0, run.stderr + (log.read_text() if log.is_file() else "")
+    assert run.returncode == 0, run.log
 
     # A complete, valid MEDS dataset: the same shards, the metadata carried over, every file in its MEDS schema.
     assert sorted(
@@ -198,7 +257,7 @@ def test_event_times_pipeline(tmp_path: Path, action: str):
             == ["GENDER//F", "MEDS_BIRTH", *COMMON] * 2
         )
 
-    [record] = dataset["meds_data_quality"]
+    record, structure = dataset["meds_data_quality"]
     assert {k: record[k] for k in ("check", "stage", "action", "shards")} == {
         "check": "event_times",
         "stage": "dq_filter_event_times",
@@ -216,4 +275,83 @@ def test_event_times_pipeline(tmp_path: Path, action: str):
     }
     assert (counts["events"], counts["events_flagged"]) == (27, 12)
     assert counts["events_dropped"] == (12 if action == "drop" else 0)
+    # The deaths after the export date are kept, and counted.
+    assert counts["anchors_outside_window"] == {"death_after_max": 3}
+    assert structure["check"] == "structure"
+    # The fixture's events are out of time order on purpose, until the ones that are too early are dropped.
+    assert problems(structure["counts"]) == (
+        {} if action == "drop" else {"shards_not_sorted_by_time": 2}
+    )
+    assert structure["counts"]["untimed_by_prefix"] == {"GENDER": 3}
     assert counts["placeholder_birth_year_subjects"] == 1
+
+
+def _subject(rows: list[tuple[dt | None, str]], subject: int = 1) -> pl.DataFrame:
+    return pl.DataFrame(
+        {
+            "subject_id": [subject] * len(rows),
+            "time": [t for t, _ in rows],
+            "code": [c for _, c in rows],
+        },
+        schema_overrides={"time": pl.Datetime("us")},
+    )
+
+
+def test_implausible_birth_or_death_does_not_empty_the_subject():
+    """A death in 1800 or a birth in 2122 says nothing about the other events."""
+    df = _subject(
+        [
+            (dt(1800, 1, 1), "MEDS_DEATH"),
+            (dt(2020, 1, 1), "LAB//x"),
+            (dt(2122, 1, 1), "MEDS_BIRTH"),
+        ]
+    )
+    window = TimeWindow(dt(1900, 1, 1), dt(2026, 1, 1), drop_before_birth=True)
+    kept, counts = filter_event_times(df, window)
+    assert kept.equals(df)
+    assert counts["anchors_outside_window"] == {
+        "birth_after_max": 1,
+        "death_before_min": 1,
+    }
+
+
+def test_birth_codes_of_the_dataset():
+    df = _subject([(dt(1980, 1, 1), "LAB//early"), (dt(1990, 1, 1), "SNOMED/3950001")])
+    _, counts = filter_event_times(df, TimeWindow(drop_before_birth=True))
+    assert (counts["events_flagged"], counts["subjects_without_birth"]) == (0, 1)
+    window = TimeWindow(drop_before_birth=True, birth_codes=("SNOMED/3950001",))
+    kept, counts = filter_event_times(df, window)
+    assert kept["code"].to_list() == ["SNOMED/3950001"]
+    assert counts["subjects_without_birth"] == 0
+
+
+def test_date_shifted_dataset_is_refused(tmp_path: Path):
+    """An export date is no bound for dates shifted into the future: the run stops, without a dataset.json, and can
+    be finished with a higher limit."""
+    source, output = tmp_path / "meds", tmp_path / "checked"
+    shifted = _subject(
+        [(dt(2100, 1, 1), "MEDS_BIRTH")] + [(dt(2150, 1, d), "LAB//x") for d in range(1, 9)]
+    )  # fmt: skip
+    write_meds(source, {"train/0.parquet": shifted})
+    args = ("event_times.yaml", source, output, "event_time_max=dataset_version")
+    run = run_pipeline(*args)
+    assert run.returncode != 0
+    assert "dropped 8 of 9 events, more than max_dropped_share (0.5)" in run.log
+    assert not (output / meds.dataset_metadata_filepath).exists()
+    run = run_pipeline(*args, "max_dropped_share=1")
+    assert run.returncode == 0, run.log
+    assert (output / meds.dataset_metadata_filepath).is_file()
+
+
+def test_a_placeholder_death_puts_no_event_after_it():
+    """A death in 1800 would count the subject's whole record; with a lower bound it is not used. The dataset's own
+    death codes are."""
+    df = _subject(
+        [(dt(1800, 1, 1), "DIED"), (dt(2020, 1, 1), "LAB//x"), (dt(2021, 1, 1), "LAB//x")]
+    )  # fmt: skip
+    window = TimeWindow(report_after_death=True, death_codes=("DIED",))
+    assert filter_event_times(df, window)[1]["after_death"] == 2
+    window = TimeWindow(dt(1900, 1, 1), report_after_death=True, death_codes=("DIED",))
+    _, counts = filter_event_times(df, window)
+    assert counts["after_death"] == 0
+    assert counts["anchors_outside_window"] == {"death_before_min": 1}

@@ -1,0 +1,77 @@
+# The documentation site (https://zensical.org/docs/setup/basics/), built from docs/.
+[project]
+site_name = "meds_data_quality"
+site_description = "Data quality checks and corrections for MEDS datasets, as MEDS-Transforms stages."
+site_url = "https://www.rpvandewater.com/meds_data_quality/"
+repo_url = "https://github.com/rvandewater/meds_data_quality"
+repo_name = "meds_data_quality"
+docs_dir = "docs"
+site_dir = "site"
+extra_css = ["stylesheets/extra.css"]
+nav = [
+  { "Home" = "index.md" },
+  { "Getting started" = "getting-started.md" },
+  { "Checks" = [
+    "checks/index.md",
+    { "Event times" = "checks/event-times.md" },
+    { "Numeric placeholders" = "checks/numeric-placeholders.md" },
+    { "The result" = "checks/result.md" },
+  ] },
+  { "Coverage" = "coverage.md" },
+  { "Pipelines" = "pipelines.md" },
+  { "The record" = "record.md" },
+  { "In an ETL build" = "etl.md" },
+  { "Python API" = "reference.md" },
+  { "Development" = "development.md" },
+]
+
+[project.theme]
+language = "en"
+features = [
+  "content.code.copy",
+  "navigation.footer",
+  "navigation.indexes",
+  "navigation.instant",
+  "navigation.top",
+  "navigation.tracking",
+  "search.highlight",
+  "toc.follow",
+]
+
+[[project.theme.palette]]
+media = "(prefers-color-scheme)"
+toggle.icon = "lucide/sun-moon"
+toggle.name = "Switch to light mode"
+
+[[project.theme.palette]]
+media = "(prefers-color-scheme: light)"
+scheme = "default"
+toggle.icon = "lucide/sun"
+toggle.name = "Switch to dark mode"
+
+[[project.theme.palette]]
+media = "(prefers-color-scheme: dark)"
+scheme = "slate"
+toggle.icon = "lucide/moon"
+toggle.name = "Switch to system preference"
+
+[project.plugins.mkdocstrings.handlers.python]
+paths = ["src"]
+
+[project.plugins.mkdocstrings.handlers.python.options]
+docstring_style = "google"
+heading_level = 3
+members_order = "source"
+show_root_heading = false
+show_root_toc_entry = false
+show_source = false
+
+[project.markdown_extensions]
+admonition = {}
+attr_list = {}
+tables = {}
+toc.permalink = true
+pymdownx.details = {}
+pymdownx.highlight.anchor_linenums = true
+pymdownx.inlinehilite = {}
+pymdownx.superfences = {}

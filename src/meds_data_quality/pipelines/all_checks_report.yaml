@@ -1,0 +1,21 @@
+# Every check over an existing MEDS dataset, without changing an event:
+#
+#   MEDS_transform-pipeline pkg://meds_data_quality.pipelines.all_checks_report.yaml --overrides \
+#     input_dir=/path/to/MEDS output_dir=/path/to/MEDS_checked
+#
+# No option is needed. The rules of dq_filter_event_times (event_time_min, event_time_max, drop_events_before_birth) can
+# be added as `++stage_cfg.<option>=<value>` overrides; their events are counted, not dropped.
+description: >-
+  Counts events after death (and events with implausible times, for the rules that are set) and numeric placeholders in
+  the MEDS dataset in input_dir, checks its structure, copies it unchanged to output_dir, and records the results in
+  metadata/dataset.json under meds_data_quality.
+
+input_dir: ???
+output_dir: ???
+
+stages:
+  - dq_filter_event_times:
+      action: report
+      report_events_after_death: true
+  - dq_report_numeric_placeholders
+  - dq_finalize_metadata

@@ -1,0 +1,23 @@
+# Count, per code, the numeric values that look like placeholders in an existing MEDS dataset, without changing
+# them:
+#
+#   MEDS_transform-pipeline pkg://meds_data_quality.pipelines.numeric_placeholders_report.yaml --overrides \
+#     input_dir=/path/to/MEDS output_dir=/path/to/MEDS_checked \
+#     ++stage_cfg.placeholder_values=[9999999]
+#
+# All-nines numbers of four or more digits are candidates without any option; placeholder_values adds others. A
+# candidate is flagged when the code's other values all stay below a tenth of it (max_other_ratio). The output is
+# a complete MEDS dataset with the same events (the shards are rewritten unchanged), and the input's metadata/ with
+# the result appended to dataset.json, under meds_data_quality. A code is listed only with at least 10 events and
+# 10 subjects (min_cell); for a public dataset, ++stage_cfg.min_cell=1 ++stage_cfg.public_data=true lists all.
+description: >-
+  Counts, per code, the numeric values that look like placeholders (all nines, or one of placeholder_values, far
+  above every other value of the code) in the MEDS dataset in input_dir, copies the dataset unchanged to
+  output_dir, and records the codes and counts in metadata/dataset.json under meds_data_quality.
+
+input_dir: ???
+output_dir: ???
+
+stages:
+  - dq_report_numeric_placeholders
+  - dq_finalize_metadata
