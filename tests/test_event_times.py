@@ -1,7 +1,6 @@
 """The implausible event times: the per-frame rules, and the `event_times` pipelines over a synthetic MEDS dataset."""
 
 import json
-import subprocess
 from datetime import datetime as dt
 from pathlib import Path
 
@@ -9,8 +8,10 @@ import meds
 import polars as pl
 import pyarrow.parquet as pq
 import pytest
+from conftest import run_pipeline, write_meds
 
 from MEDS_data_quality.event_times import TimeWindow, filter_event_times
+from MEDS_data_quality.structure import problems
 
 
 def _events(subject: int, birth: dt) -> pl.DataFrame:
@@ -93,49 +94,6 @@ def test_filter_event_times_rules_and_counts(window, kept, by_group):
     assert counts["subjects_all_events_flagged"] == 0
 
 
-def _write_meds(root: Path, shards: dict[str, pl.DataFrame]) -> None:
-    """A synthetic MEDS dataset in `root`, in the MEDS schemas."""
-    for name, df in shards.items():
-        (root / "data" / name).parent.mkdir(parents=True, exist_ok=True)
-        pq.write_table(meds.DataSchema.align(df.to_arrow()), root / "data" / name)
-    (root / "metadata").mkdir()
-    codes = sorted(set(pl.concat(shards.values())["code"]))
-    pq.write_table(
-        meds.CodeMetadataSchema.align(
-            pl.DataFrame(
-                {
-                    "code": codes,
-                    "description": codes,
-                    "parent_codes": [None] * len(codes),
-                }
-            ).to_arrow()
-        ),
-        root / meds.code_metadata_filepath,
-    )
-    splits = [
-        (s, name.split("/")[0])
-        for name, df in shards.items()
-        for s in df["subject_id"].unique()
-    ]
-    pq.write_table(
-        meds.SubjectSplitSchema.align(
-            pl.DataFrame(
-                splits, schema=["subject_id", "split"], orient="row"
-            ).to_arrow()
-        ),
-        root / meds.subject_splits_filepath,
-    )
-    (root / meds.dataset_metadata_filepath).write_text(
-        json.dumps(
-            {
-                "dataset_name": "synthetic",
-                "dataset_version": "2026-12-11",
-                "etl_name": "test",
-            }
-        )
-    )
-
-
 @pytest.mark.parametrize("action", ["drop", "report"])
 def test_event_times_pipeline(tmp_path: Path, action: str):
     """`event_times.yaml` (and its report-only twin) through MEDS-Transforms, into a new, valid MEDS dataset."""
@@ -146,20 +104,13 @@ def test_event_times_pipeline(tmp_path: Path, action: str):
         "held_out/0.parquet": _events(3, dt(1985, 7, 1)),
     }
     source, output = tmp_path / "meds", tmp_path / "checked"
-    _write_meds(source, shards)
+    write_meds(source, shards)
     pipeline = "event_times.yaml" if action == "drop" else "event_times_report.yaml"
-    run = subprocess.run(
-        [
-            "MEDS_transform-pipeline", f"pkg://MEDS_data_quality.pipelines.{pipeline}", "--overrides",
-            f"input_dir={source}", f"output_dir={output}",
-            "++stage_cfg.event_time_min=1900-01-01", "++stage_cfg.event_time_max=dataset_version",
-            "++stage_cfg.drop_events_before_birth=true",
-        ],
-        capture_output=True,
-        text=True,
+    run = run_pipeline(
+        pipeline, source, output,
+        "event_time_min=1900-01-01", "event_time_max=dataset_version", "drop_events_before_birth=true",
     )  # fmt: skip
-    log = output / ".logs" / "pipeline.log"
-    assert run.returncode == 0, run.stderr + (log.read_text() if log.is_file() else "")
+    assert run.returncode == 0, run.log
 
     # A complete, valid MEDS dataset: the same shards, the metadata carried over, every file in its MEDS schema.
     assert sorted(
@@ -198,7 +149,7 @@ def test_event_times_pipeline(tmp_path: Path, action: str):
             == ["GENDER//F", "MEDS_BIRTH", *COMMON] * 2
         )
 
-    [record] = dataset["meds_data_quality"]
+    record, structure = dataset["meds_data_quality"]
     assert {k: record[k] for k in ("check", "stage", "action", "shards")} == {
         "check": "event_times",
         "stage": "dq_filter_event_times",
@@ -216,4 +167,98 @@ def test_event_times_pipeline(tmp_path: Path, action: str):
     }
     assert (counts["events"], counts["events_flagged"]) == (27, 12)
     assert counts["events_dropped"] == (12 if action == "drop" else 0)
+    # The deaths after the export date are kept, and counted.
+    assert counts["anchors_outside_window"] == {"death_after_max": 3}
+    assert structure["check"] == "structure"
+    # The fixture's events are out of time order on purpose, until the ones that are too early are dropped.
+    assert problems(structure["counts"]) == (
+        {} if action == "drop" else {"shards_not_sorted_by_time": 2}
+    )
+    assert structure["counts"]["untimed_by_prefix"] == {"GENDER": 3}
     assert counts["placeholder_birth_year_subjects"] == 1
+
+
+def _subject(rows: list[tuple[dt | None, str]], subject: int = 1) -> pl.DataFrame:
+    return pl.DataFrame(
+        {
+            "subject_id": [subject] * len(rows),
+            "time": [t for t, _ in rows],
+            "code": [c for _, c in rows],
+        },
+        schema_overrides={"time": pl.Datetime("us")},
+    )
+
+
+def test_events_after_death_keep_the_margin():
+    df = _subject(
+        [
+            (dt(2020, 1, 1), "MEDS_DEATH"),  # a date-only death, at midnight
+            (dt(2020, 1, 1, 9), "LAB//same_day"),
+            (dt(2020, 1, 2), "LAB//at_the_margin"),
+            (dt(2020, 1, 15), "BILL//weeks"),
+            (dt(2020, 6, 1), "BILL//months"),
+        ]
+    )
+    kept, counts = filter_event_times(
+        df, TimeWindow(drop_after_death=True), group_by=None
+    )
+    assert kept["code"].to_list() == [
+        "MEDS_DEATH",
+        "LAB//same_day",
+        "LAB//at_the_margin",
+    ]
+    assert counts["by_reason"] == {"after_death": 2}
+    assert counts["after_death_by_delay"] == {
+        "up_to_1_day": 2,
+        "1_to_30_days": 1,
+        "over_60_days": 1,
+    }
+    assert counts["subjects_with_events_after_death"] == 1
+
+
+def test_implausible_birth_or_death_does_not_empty_the_subject():
+    """A death in 1800 or a birth in 2122 says nothing about the other events."""
+    df = _subject(
+        [
+            (dt(1800, 1, 1), "MEDS_DEATH"),
+            (dt(2020, 1, 1), "LAB//x"),
+            (dt(2122, 1, 1), "MEDS_BIRTH"),
+        ]
+    )
+    window = TimeWindow(
+        dt(1900, 1, 1), dt(2026, 1, 1), drop_before_birth=True, drop_after_death=True
+    )
+    kept, counts = filter_event_times(df, window)
+    assert kept.equals(df)
+    assert counts["anchors_outside_window"] == {
+        "birth_after_max": 1,
+        "death_before_min": 1,
+    }
+
+
+def test_birth_codes_of_the_dataset():
+    df = _subject([(dt(1980, 1, 1), "LAB//early"), (dt(1990, 1, 1), "SNOMED/3950001")])
+    _, counts = filter_event_times(df, TimeWindow(drop_before_birth=True))
+    assert (counts["events_flagged"], counts["subjects_without_birth"]) == (0, 1)
+    window = TimeWindow(drop_before_birth=True, birth_codes=("SNOMED/3950001",))
+    kept, counts = filter_event_times(df, window)
+    assert kept["code"].to_list() == ["SNOMED/3950001"]
+    assert counts["subjects_without_birth"] == 0
+
+
+def test_date_shifted_dataset_is_refused(tmp_path: Path):
+    """An export date is no bound for dates shifted into the future: the run stops, without a dataset.json, and can
+    be finished with a higher limit."""
+    source, output = tmp_path / "meds", tmp_path / "checked"
+    shifted = _subject(
+        [(dt(2100, 1, 1), "MEDS_BIRTH")] + [(dt(2150, 1, d), "LAB//x") for d in range(1, 9)]
+    )  # fmt: skip
+    write_meds(source, {"train/0.parquet": shifted})
+    args = ("event_times.yaml", source, output, "event_time_max=dataset_version")
+    run = run_pipeline(*args)
+    assert run.returncode != 0
+    assert "dropped 8 of 9 events, more than max_dropped_share (0.5)" in run.log
+    assert not (output / meds.dataset_metadata_filepath).exists()
+    run = run_pipeline(*args, "max_dropped_share=1")
+    assert run.returncode == 0, run.log
+    assert (output / meds.dataset_metadata_filepath).is_file()

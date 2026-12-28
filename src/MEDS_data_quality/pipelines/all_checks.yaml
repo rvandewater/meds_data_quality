@@ -1,0 +1,20 @@
+# Every check, into a new MEDS dataset. Nothing is changed unless asked for:
+#
+#   MEDS_transform-pipeline pkg://MEDS_data_quality.pipelines.all_checks.yaml --overrides \
+#     input_dir=/path/to/MEDS output_dir=/path/to/MEDS_checked \
+#     ++stage_cfg.drop_events_before_birth=true ++stage_cfg.drop_events_after_death=true \
+#     '++stage_cfg.sentinel_values=[9999999]'
+#
+# Add ++stage_cfg.action=drop to drop the flagged events and ++stage_cfg.sentinel_action=blank to blank the values.
+description: >-
+  Counts events with implausible times and sentinel values in the MEDS dataset in input_dir and, only if asked,
+  drops or blanks them in output_dir; records the counts and the dataset's structure in metadata/dataset.json.
+
+input_dir: ???
+output_dir: ???
+
+stages:
+  - dq_filter_event_times:
+      action: report
+  - dq_sentinel_values
+  - dq_finalize_metadata

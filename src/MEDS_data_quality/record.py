@@ -63,11 +63,19 @@ def sum_counts(total: Mapping[str, Any], counts: Mapping[str, Any]) -> dict[str,
     Examples:
         >>> sum_counts({"events": 3, "by_reason": {"after_max": 1}}, {"events": 2, "by_reason": {"before_min": 4}})
         {'events': 5, 'by_reason': {'after_max': 1, 'before_min': 4}}
+        >>> sum_counts({}, {"share": 0.5})
+        Traceback (most recent call last):
+            ...
+        TypeError: share: 0.5 is not a count; shares and the like cannot be added up over shards.
     """
     out = dict(total)
     for key, value in counts.items():
         if isinstance(value, Mapping):
             out[key] = sum_counts(out.get(key, {}), value)
+        elif type(value) is not int:
+            raise TypeError(
+                f"{key}: {value!r} is not a count; shares and the like cannot be added up over shards."
+            )
         else:
             out[key] = out.get(key, 0) + value
     return out
@@ -100,10 +108,18 @@ def merge_stage_counts(directory: Path) -> dict[str, Any] | None:
                 "output, and run the stage again."
             )
         total = sum_counts(total, shard["counts"])
+    return make_record(header, total, len(files))
+
+
+def make_record(
+    header: Mapping[str, Any], counts: Mapping[str, Any], shards: int
+) -> dict[str, Any]:
+    """A record of `dataset.json`: `header` (`HEADER_KEYS`), the `counts` over `shards` shards, this package's version
+    and the time."""
     return {
         **header,
-        "counts": _sorted(total),
-        "shards": len(files),
+        "counts": _sorted(counts),
+        "shards": shards,
         "meds_data_quality_version": __version__,
         "recorded_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
     }

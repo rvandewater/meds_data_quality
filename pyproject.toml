@@ -31,6 +31,7 @@ Repository = "https://github.com/rvandewater/MEDS_data_quality"
 
 [project.entry-points."MEDS_transforms.stages"]
 dq_filter_event_times = "MEDS_data_quality.stages.filter_event_times:main"
+dq_sentinel_values = "MEDS_data_quality.stages.sentinel_values:main"
 dq_finalize_metadata = "MEDS_data_quality.stages.finalize_metadata:main"
 
 [build-system]

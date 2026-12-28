@@ -1,0 +1,17 @@
+# Count, or blank, numbers that stand for "no value" in an existing MEDS dataset, into a new MEDS dataset:
+#
+#   MEDS_transform-pipeline pkg://MEDS_data_quality.pipelines.sentinel_values.yaml --overrides \
+#     input_dir=/path/to/MEDS output_dir=/path/to/MEDS_checked \
+#     '++stage_cfg.sentinel_values=[9999999]' ++stage_cfg.sentinel_action=blank
+#
+# Without sentinel_action=blank the values are only counted.
+description: >-
+  Counts or, with sentinel_action=blank, makes null the numeric values listed in sentinel_values, from the MEDS
+  dataset in input_dir into output_dir, and records the counts in metadata/dataset.json under meds_data_quality.
+
+input_dir: ???
+output_dir: ???
+
+stages:
+  - dq_sentinel_values
+  - dq_finalize_metadata
