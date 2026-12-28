@@ -50,6 +50,11 @@ NO_GROUP = "<none>"
 #: The columns `flag_event_times` adds.
 REASON_COLUMN = "_dq_reason"
 GROUP_COLUMN = "_dq_group"
+#: MEDS-Extract's `<table>/<event>` of an event, where the table can be a path (`hosp/admissions/discharge`).
+SOURCE_BLOCK = "source_block"
+#: The group of a `source_block`: all but its last part. Of another column: its first part.
+_TABLE = r"^(.*?)(?:/[^/]*)?$"
+_PREFIX = r"^([^/]*)"
 AFTER_DEATH_COLUMN = "_dq_after_death"
 #: The counts of events after death and of their subjects: one cell, released or withheld together.
 AFTER_DEATH = ("after_death", "after_death_subjects")
@@ -277,7 +282,8 @@ def flag_event_times(
 ) -> pl.LazyFrame:
     """`df` (MEDS events: `subject_id`, `time`, `code`) with three columns added, lazily and in order:
     `REASON_COLUMN`, the first of `REASONS` the event breaks (null if none), `GROUP_COLUMN`, the value of the
-    column `group_by` up to its first `/` (the table of a `source_block`, the prefix of a `code`; `NO_GROUP` when
+    column `group_by` up to its first `/` (the prefix of a `code`), or the table of a `source_block`, which is all
+    before its last `/` (`NO_GROUP` when
     null), or null when `group_by` is None or not a column of `df`, and `AFTER_DEATH_COLUMN`, whether the event
     is later than the subject's death plus `death_margin_days` (false unless `report_after_death`).
 
@@ -303,7 +309,7 @@ def flag_event_times(
         group = (
             pl.col(group_by)
             .cast(pl.String)
-            .str.extract(r"^([^/]*)", 1)
+            .str.extract(_TABLE if group_by == SOURCE_BLOCK else _PREFIX, 1)
             .fill_null(NO_GROUP)
         )
     else:

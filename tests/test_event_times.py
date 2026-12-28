@@ -408,3 +408,22 @@ def test_the_check_without_the_events_agrees_with_the_filter():
     keep, same = check_event_times(df.lazy(), window)
     assert counts == same and df.filter(keep).equals(kept) and kept.height < df.height
     assert check_event_times(df, window, action="report")[0] is None
+
+
+@pytest.mark.parametrize(
+    "group_by, value, group",
+    [
+        ("source_block", "person/birth", "person"),
+        ("source_block", "hosp/admissions/discharge", "hosp/admissions"),
+        ("source_block", "death", "death"),
+        ("source_block", None, "<none>"),
+        ("code", "LAB//1/2", "LAB"),
+    ],
+)
+def test_groups_are_tables_or_code_prefixes(group_by, value, group):
+    df = _subject([(dt(2020, 1, 1), "LAB//x")])
+    df = df.with_columns(pl.lit(value, pl.String).alias(group_by))
+    _, counts = filter_event_times(
+        df, TimeWindow(time_max=dt(2019, 1, 1)), group_by=group_by
+    )
+    assert counts["by_group"] == {group: {"after_max": 1}}

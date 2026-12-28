@@ -94,8 +94,8 @@ def _main(cfg: Any) -> None:
       subject's latest death plus the margin, and their subjects (`after_death`, `after_death_subjects`).
       They are never dropped, whatever `action` is. Both are recorded as `<10` unless both are at least
       `min_cell` (10); a lower `min_cell` needs `public_data: true`.
-    - `group_by` (`source_block`): also count by this column, up to its first `/` (the table of a
-      `source_block`); a dataset without it is not grouped; null: no grouping.
+    - `group_by` (`source_block`): also count by this column: the table of a `source_block` (all before its
+      last `/`), or any other column up to its first `/`; a dataset without it is not grouped; null: no grouping.
 
     Untimed events and birth and death events are never flagged, and no subject is dropped. An event
     that breaks several rules is counted under the first of `before_min`, `after_max`, `before_birth`. The
