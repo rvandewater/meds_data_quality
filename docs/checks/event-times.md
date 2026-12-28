@@ -18,7 +18,7 @@ in 2122), scheduled appointments and planned ends after the export date, and eve
 | `death_margin_days`              | `1`            | how many days after death are not counted: a death known by its date only is at midnight, and the records of that day are not after it                                    |
 | `min_cell`                       | `10`           | nothing: `after_death` and `after_death_subjects` are recorded as `<10` unless both are at least this; below 10 needs `public_data: true`                                 |
 | `public_data` | `false` | nothing: must be `true` for a `min_cell` below 10 |
-| `group_by`                       | `source_block` | nothing: also counts by this column, up to its first `/` (the table of a MEDS-Extract `source_block`, the prefix of a `code`); a dataset without the column is not grouped; `null`: no grouping |
+| `group_by`                       | `source_block` | nothing: also counts by this column: the table of a MEDS-Extract `source_block` (all before its last `/`, such as `hosp/admissions`), or any other column up to its first `/` (the prefix of a `code`); a dataset without the column is not grouped; `null`: no grouping |
 
 `birth_codes` (`[MEDS_BIRTH]`) and `death_codes` (`[MEDS_DEATH]`) name the birth and death events of a dataset that
 uses other codes, e.g. `'++stage_cfg.birth_codes=[SNOMED/3950001]'`. Without them `before_birth` finds no birth and flags
@@ -42,9 +42,9 @@ nothing; `subjects_without_birth` counts the subjects it cannot check.
 - An event that breaks several rules is counted once, under the first of `before_min`, `after_max`, `before_birth`.
 - A subject's birth is its earliest `MEDS_BIRTH` time; a subject without one has no event before birth.
 
-Each shard is read lazily, flagged with Polars expressions, and collected once to be written, as MEDS-Transforms'
-own stages do. Its counts are written to `<output_dir>/<stage>/dq_counts/<shard>.json` before the shard, so every
-finished shard has its counts.
+Only the columns the rules read are loaded. A shard that keeps all its events is copied byte for byte when it is in the
+MEDS data schema already; any other is loaded whole and written anew. A shard's counts are written to
+`<output_dir>/<stage>/dq_counts/<shard>.json` before the shard, so every finished shard has its counts.
 
 ## When a flag is wrong
 

@@ -50,6 +50,11 @@ NO_GROUP = "<none>"
 #: The columns `flag_event_times` adds.
 REASON_COLUMN = "_dq_reason"
 GROUP_COLUMN = "_dq_group"
+#: MEDS-Extract's `<table>/<event>` of an event, where the table can be a path (`hosp/admissions/discharge`).
+SOURCE_BLOCK = "source_block"
+#: The group of a `source_block`: all but its last part. Of another column: its first part.
+_TABLE = r"^(.*?)(?:/[^/]*)?$"
+_PREFIX = r"^([^/]*)"
 AFTER_DEATH_COLUMN = "_dq_after_death"
 #: The counts of events after death and of their subjects: one cell, released or withheld together.
 AFTER_DEATH = ("after_death", "after_death_subjects")
@@ -277,7 +282,8 @@ def flag_event_times(
 ) -> pl.LazyFrame:
     """`df` (MEDS events: `subject_id`, `time`, `code`) with three columns added, lazily and in order:
     `REASON_COLUMN`, the first of `REASONS` the event breaks (null if none), `GROUP_COLUMN`, the value of the
-    column `group_by` up to its first `/` (the table of a `source_block`, the prefix of a `code`; `NO_GROUP` when
+    column `group_by` up to its first `/` (the prefix of a `code`), or the table of a `source_block`, which is all
+    before its last `/` (`NO_GROUP` when
     null), or null when `group_by` is None or not a column of `df`, and `AFTER_DEATH_COLUMN`, whether the event
     is later than the subject's death plus `death_margin_days` (false unless `report_after_death`).
 
@@ -303,7 +309,7 @@ def flag_event_times(
         group = (
             pl.col(group_by)
             .cast(pl.String)
-            .str.extract(r"^([^/]*)", 1)
+            .str.extract(_TABLE if group_by == SOURCE_BLOCK else _PREFIX, 1)
             .fill_null(NO_GROUP)
         )
     else:
@@ -472,14 +478,29 @@ def filter_event_times(
         >>> kept.equals(df), counts["after_death"], counts["after_death_subjects"], counts["events_flagged"]
         (True, 1, 1, 0)
     """
+    df = df.lazy().collect()
+    keep, counts = check_event_times(df, window, group_by, action)
+    return df if keep is None else df.filter(keep), counts
+
+
+def check_event_times(
+    df: pl.DataFrame | pl.LazyFrame,
+    window: TimeWindow,
+    group_by: str | None = "source_block",
+    action: str = "drop",
+) -> tuple[pl.Series | None, dict[str, Any]]:
+    """`filter_event_times` without the events: which rows of `df` to keep, in order (None: all of them), and the
+    counts. Only the columns the rules read are loaded, once, so a wide shard costs no more than a narrow one."""
     if action not in ACTIONS:
         raise ValueError(f"action must be one of {ACTIONS}, got {action!r}.")
     lf = df.lazy()
-    grouped = group_by is not None and group_by in lf.collect_schema()
-    flagged = flag_event_times(lf, window, group_by if grouped else None).collect()
+    columns = lf.collect_schema().names()
+    grouped = group_by is not None and group_by in columns
+    needed = {"subject_id", "time", "code", *([group_by] if grouped else [])}
+    flagged = flag_event_times(
+        lf.select(c for c in columns if c in needed), window, group_by
+    ).collect()
     counts = count_flags(flagged, window, grouped)
-    kept = (
-        flagged.filter(pl.col(REASON_COLUMN).is_null()) if action == "drop" else flagged
-    )
-    counts["events_dropped"] = flagged.height - kept.height
-    return kept.drop(REASON_COLUMN, GROUP_COLUMN, AFTER_DEATH_COLUMN), counts
+    dropped = counts["events_flagged"] if action == "drop" else 0
+    counts["events_dropped"] = dropped
+    return flagged[REASON_COLUMN].is_null() if dropped else None, counts

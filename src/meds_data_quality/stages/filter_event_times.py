@@ -19,7 +19,7 @@ import polars as pl
 from MEDS_transforms.mapreduce import map_stage
 from MEDS_transforms.stages import Stage
 
-from ..event_times import ACTIONS, counts_header, filter_event_times, resolve_window
+from ..event_times import ACTIONS, check_event_times, counts_header, resolve_window
 from ..record import (
     MIN_CELL,
     counts_dir,
@@ -27,7 +27,7 @@ from ..record import (
     resolve_min_cell,
     write_shard_counts,
 )
-from . import check_new_output, plain, write_meds_shard
+from . import check_new_output, copy_meds_shard, input_shard, plain, write_meds_shard
 
 logger = logging.getLogger(__name__)
 
@@ -51,18 +51,22 @@ DEFAULT_CONFIG: dict[str, Any] = {
 
 
 def write_shard(
-    result: tuple[pl.DataFrame, dict[str, Any]],
+    result: tuple[pl.LazyFrame, pl.Series | None, dict[str, Any]],
     out_fp: Path,
     *,
-    data_root: Path,
+    stage_cfg: Any,
     counts_root: Path,
     header: dict[str, Any],
 ) -> None:
-    """Write a shard's counts, then the shard (MEDS data schema), each through a staged file."""
-    kept, counts = result
-    shard = out_fp.relative_to(data_root).with_suffix("")
+    """Write a shard's counts, then the shard (MEDS data schema), each through a staged file. A shard that keeps all
+    its events is copied if it can be."""
+    events, keep, counts = result
+    shard = out_fp.relative_to(stage_cfg.output_dir).with_suffix("")
     write_shard_counts(counts_root, shard.as_posix(), header, counts)
-    write_meds_shard(kept, out_fp)
+    if keep is not None:
+        write_meds_shard(events.collect().filter(keep), out_fp)
+    elif not copy_meds_shard(input_shard(stage_cfg, out_fp), out_fp):
+        write_meds_shard(events.collect(), out_fp)
     reasons = ", ".join(f"{r} {n:,}" for r, n in counts["by_reason"].items()) or "none"
     logger.info(
         f"{shard}: {counts['events_flagged']:,} of {counts['events']:,} events flagged ({reasons}), "
@@ -90,8 +94,8 @@ def _main(cfg: Any) -> None:
       subject's latest death plus the margin, and their subjects (`after_death`, `after_death_subjects`).
       They are never dropped, whatever `action` is. Both are recorded as `<10` unless both are at least
       `min_cell` (10); a lower `min_cell` needs `public_data: true`.
-    - `group_by` (`source_block`): also count by this column, up to its first `/` (the table of a
-      `source_block`); a dataset without it is not grouped; null: no grouping.
+    - `group_by` (`source_block`): also count by this column: the table of a `source_block` (all before its
+      last `/`), or any other column up to its first `/`; a dataset without it is not grouped; null: no grouping.
 
     Untimed events and birth and death events are never flagged, and no subject is dropped. An event
     that breaks several rules is counted under the first of `before_min`, `after_max`, `before_birth`. The
@@ -126,14 +130,15 @@ def _main(cfg: Any) -> None:
         )
 
     def compute(df):
-        return filter_event_times(df, window, group_by=group_by, action=action)
+        events = df.lazy()
+        return events, *check_event_times(events, window, group_by, action)
 
     map_stage(
         cfg,
         compute,
         write_fn=partial(
             write_shard,
-            data_root=Path(stage_cfg.output_dir),
+            stage_cfg=stage_cfg,
             counts_root=counts_dir(cfg.output_dir, cfg.stage),
             header=header,
         ),

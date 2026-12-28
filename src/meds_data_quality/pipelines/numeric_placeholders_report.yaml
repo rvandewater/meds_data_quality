@@ -7,7 +7,7 @@
 #
 # All-nines numbers of four or more digits are candidates without any option; placeholder_values adds others. A
 # candidate is flagged when the code's other values all stay below a tenth of it (max_other_ratio). The output is
-# a complete MEDS dataset with the same events (the shards are rewritten unchanged), and the input's metadata/ with
+# a complete MEDS dataset with the same events (the shards are copied), and the input's metadata/ with
 # the result appended to dataset.json, under meds_data_quality. A code is listed only with at least 10 events and
 # 10 subjects (min_cell); for a public dataset, ++stage_cfg.min_cell=1 ++stage_cfg.public_data=true lists all.
 description: >-
